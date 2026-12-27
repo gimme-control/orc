@@ -29,15 +29,6 @@ echo "$first" > "$root/first-commit"
 git -C "$repo" config uploadpack.allowAnySHA1InWant true
 [[ -e $clone ]] || git init -q "$clone"
 git -C "$clone" remote get-url origin >/dev/null 2>&1 || git -C "$clone" remote add origin "$repo"
-if [[ $(git -C "$clone" remote get-url origin) != "$repo" ]]; then
-  # Set up by an older orc, which used GitHub. Bring the branches of its jobs along.
-  git -C "$clone" remote set-url origin "$repo"
-  git -C "$clone" config --unset-all remote.origin.pushurl || true
-  git -C "$clone" config --unset core.sshCommand || true
-  if [[ -n $(git -C "$clone" for-each-ref refs/heads/orc/) ]]; then
-    git -C "$clone" push -q origin 'refs/heads/orc/*:refs/heads/orc/*'
-  fi
-fi
 git -C "$clone" config user.name "Orc"
 git -C "$clone" config user.email "orc@localhost"
 git -C "$clone" config orc.project "$project"

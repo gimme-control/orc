@@ -58,7 +58,7 @@ struct View {
   bool more = false;     // log had more rows than shown
   bool agent = false;    // running inside a job
   bool home = false;     // `orc` alone
-  int shown = 0;         // rows kept by the default terminal limit
+  int service = 0;       // init: 1 if this computer runs its jobs too, 2 if that did not start
   const Client *client = nullptr;
   Row request;
 };

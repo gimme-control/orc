@@ -10,15 +10,6 @@ fs::path script(const string &file) {
   require(fs::exists(path), "orc is not fully installed, missing " + path.string());
   return path;
 }
-void write(const fs::path &path, const string &text) {
-  fs::create_directories(path.parent_path());
-  auto tmp = path.parent_path() / nonce();
-  std::ofstream file(tmp);
-  file << text;
-  file.close();
-  require(bool(file), "cannot save " + path.string());
-  fs::rename(tmp, path);
-}
 string repository(const string &project) {
   return server() + ":.local/state/orc-projects/" + project + "/repo.git";
 }
@@ -55,14 +46,14 @@ int login(const string &host) {
   }
   if (terminal({"bash", script("login.sh"), name(host), ORC_REVISION}))
     return 1;
-  write(home / "server", host + "\n");
+  save(home / "server", host + "\n");
   // The same projects under a new address.
   if (!old.empty() && old != host && fs::exists(home / "routes"))
     for (auto &route : fs::directory_iterator(home / "routes")) {
       string at;
       std::ifstream(route.path()) >> at;
       if (at == old)
-        write(route.path(), host + "\n");
+        save(route.path(), host + "\n");
     }
   std::cout << "Logged in to " << host << ". Now run orc init in each project." << '\n';
   return 0;
@@ -103,11 +94,11 @@ void fetch_branch(const Client &c, const string &branch) {
     return;
   // Our copy may already have everything, for example with your own commits on top.
   auto theirs = git_ssh({"ls-remote", from, ref});
-  const bool here = !exec({"git", "rev-parse", "--verify", "--quiet", ref}).code;
+  const bool here = has_ref(ref);
   require(theirs.code || here || !theirs.out.empty(), "this job changed nothing");
   if (!theirs.code && here) {
     const auto commit = theirs.out.substr(0, theirs.out.find('\t'));
-    if (commit.empty() || !exec({"git", "merge-base", "--is-ancestor", commit, ref}).code)
+    if (commit.empty() || contains(commit, ref))
       return;
   }
   fail("cannot get branch " + branch + ": " + done.error);
@@ -115,7 +106,7 @@ void fetch_branch(const Client &c, const string &branch) {
 
 // The service that runs jobs on this computer.
 bool work_here(const string &project, const string &host) {
-  Args cmd{"bash", script("service.sh"), git(".", {"rev-parse", "--show-toplevel"}), project};
+  Args cmd{"bash", script("service.sh"), toplevel(), project};
   if (!host.empty())
     cmd.push_back(host);
   auto done = exec(cmd);

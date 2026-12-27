@@ -180,10 +180,8 @@ Tool input cannot select arbitrary paths or hosts.
 
 ## Deployment and recovery
 
-Back up the coordinator and drain v2 workers. The first v3 connection migrates
-the database transactionally, preserving hexadecimal logs. New chunks use binary
-storage. Old binaries cannot open v3. Verify the
-upgrade with `orc doctor`.
+Back up the coordinator before an upgrade and verify it with `orc doctor`. This orc
+opens databases and backups of version 3 only.
 For rollback, quiesce workers and use the previous binary with a restored backup.
 Reconcile refs, tasks and orphaned processes before resuming. Run
 `orc init` again to restore services.
@@ -270,12 +268,6 @@ of verified, archived log output. Edited or redacted copies are retained.
 `--unresolved-logs` includes old inactive failed, stopped, lost and review logs
 in the database archive. It does not remove unresolved checkouts or their files.
 The scheduled policy omits this flag.
-
-For a worker, `--log-bytes 16777216` or `ORC_LOG_BYTES=16777216` keeps the first
-16 MiB of combined output plus a truncation marker. Additional output is drained
-so the child can finish. This applies separately to the main command and check.
-Zero disables the limit. A cap can hide later diagnostics. This is not a quota
-on worktrees, patches, bundles, provider caches or output created by job code.
 
 ## Trust boundary
 

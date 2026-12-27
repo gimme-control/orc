@@ -153,7 +153,6 @@ class DisplayTest(unittest.TestCase):
         everything = self.run_orc("help", "--all")
         for group in ("Start", "Look", "Decide", "More", "Services", "Inside a job"):
             self.assertIn(f"\n{group}\n", everything)
-        self.assertIn("--limit", text)  # bench_history.py looks for it
         watch = self.run_orc("help", "watch")
         for want in ("orc watch ID", "--tail", "Example"):
             self.assertIn(want, watch)

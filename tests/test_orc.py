@@ -351,15 +351,6 @@ class OrcTest(unittest.TestCase):
             con.execute("BEGIN IMMEDIATE")
             self.assertEqual(self.rpc("claim",**registration),[])
 
-    def test_log_budget(self):
-        self.orc("run","write")
-        self.worker("import sys;sys.stdout.write('A'*300000)", "--log-bytes", "4096")
-        self.assertEqual(self.show()["status"],"completed")
-        content = self.run_cmd(Orc,"watch","1")
-        self.assertEqual(content.count("A"),4096)
-        self.assertIn("truncated", content)
-        self.assertEqual((self.home/"runs"/self.show()["session"]/"output").read_text(),content)
-
     def test_prompt_boundaries(self):
         prompt = "--help\n雪  ' --flag"
         for i, (agent, args) in enumerate([("codex",["--","{prompt}"]),("claude",["--","{prompt}"]),
@@ -412,26 +403,70 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(len(self.show(1)["thread"]),51)
         self.orc("log","--limit",0,ok=False)
 
-    def test_migrate_old_hex_logs(self):
+    def history(self, count, size=1):
+        import sqlite3
+        with sqlite3.connect(self.home/"orc.sqlite3") as db:
+            db.executemany("INSERT INTO tasks(project,prompt,agent,tags,base,status) VALUES('demo',?,'default','','','completed')",
+                           [("x"*size,)]*count)
+
+    def test_history_comes_in_big_pages(self):
+        self.history(300)
+        ids = lambda rows: [int(r["id"]) for r in rows]
+        self.assertEqual(ids(self.rpc("list", most="100")), list(range(300, 200, -1)))
+        self.assertEqual(ids(self.rpc("list", most="100", cursor="51")), list(range(50, 0, -1)))
+        self.assertEqual(ids(self.rpc("list", most="3")), [300, 299, 298])
+        self.assertEqual(len(self.rpc("list")), 12)  # what an older orc expects
+        self.assertEqual(len(self.rpc("list", limit="5")), 5)
+        for bad in ("0", "101", "x"):
+            self.assertIn("invalid number", self.rpc("list", most=bad)["error"])
+        self.assertEqual(ids(self.orc("log")), list(range(300, 0, -1)))
+        for limit in (1, 12, 13, 100, 101, 300, 999):
+            self.assertEqual(ids(self.orc("log", "--limit", limit)), list(range(300, 0, -1))[:limit])
+
+    def test_a_page_of_long_jobs_fits_in_a_response(self):
+        self.history(100, 60000)
+        page = self.rpc("list", most="100")
+        self.assertGreaterEqual(len(page), 12)
+        self.assertLess(len(json.dumps(page)), 2_000_000)
+        self.assertEqual([int(r["id"]) for r in self.orc("log")], list(range(100, 0, -1)))
+
+    def test_history_of_an_older_server(self):
+        """It knows nothing of big pages and sends 12 jobs. Count the round trips of both."""
+        self.history(40)
+        fake = self.home/"ssh"
+        for old, trips in (("", 2), ("del(q['most']);", 4)):
+            fake.write_text(f"""#!{PY}
+import json, subprocess, sys
+p = subprocess.Popen([{Orc!r}, *sys.argv[sys.argv.index("serve"):]], stdin=-1, stdout=-1, text=True)
+for line in sys.stdin:
+    q = json.loads(line)
+    if q["op"] == "list":
+        open({str(self.home/"trips")!r}, "a").write("x")
+        {old}
+    p.stdin.write(json.dumps(q)+"\\n"); p.stdin.flush()
+    sys.stdout.write(p.stdout.readline()); sys.stdout.flush()
+""")
+            fake.chmod(0o700)
+            env, self.env = self.env, {**self.env, "PATH": f"{self.home}:{self.env['PATH']}"}
+            rows = self.orc("log", "--connect", "server")
+            self.assertEqual([int(r["id"]) for r in rows], list(range(40, 0, -1)))
+            self.assertEqual(len(self.orc("log", "--connect", "server", "--limit", 5)), 5)
+            self.env = env
+            self.assertEqual(len((self.home/"trips").read_text()), trips+1)
+            (self.home/"trips").unlink()
+
+    def test_old_hex_logs(self):
         import sqlite3
         self.orc("run", "saved")
         self.worker("print('result')")
         with sqlite3.connect(self.home/"orc.sqlite3") as db:
-            db.executescript("""
-                DROP TRIGGER created_task;
-                DROP TRIGGER changed_task;
-                DROP TRIGGER changed_base;
-                DROP TABLE requests;
-                DROP TABLE events;
-                ALTER TABLE tasks DROP COLUMN policy;
-                ALTER TABLE tasks DROP COLUMN submitted;
-                ALTER TABLE runs DROP COLUMN actual_base;
-                UPDATE logs SET chunk=lower(hex(chunk));
-                PRAGMA user_version=2;
-            """)
+            db.execute("UPDATE logs SET chunk=lower(hex(chunk))")
         self.assertEqual(self.run_cmd(Orc,"watch","1").strip(), "result")
         self.assertEqual(self.run_cmd(Orc,"watch","1","--tail","3").strip(), "lt")
-        self.assertEqual(self.orc("doctor")[0]["schema"], "3")
+        with sqlite3.connect(self.home/"orc.sqlite3") as db:
+            db.execute("PRAGMA user_version=2")
+        late = subprocess.run([Orc, "--json", "log"], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        self.assertIn("unsupported database version 2", late.stderr)
 
     def test_backup_restore(self):
         script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")

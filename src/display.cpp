@@ -3,7 +3,6 @@
 #include <cctype>
 #include <cstdio>
 #include <ctime>
-#include <set>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -698,23 +697,10 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
   Rows recent, inbox;
   if (v.client && !doctor) {
     try {
-      std::set<string> seen;
-      Row q{{"limit", "12"}};
-      const bool active = count("running") || count("stopping") || count("queued");
-      for (int page = 0; active && page < 4; ++page) {
-        auto got = v.client->ask("list", q);
-        bool fresh = false;
-        for (const auto &r : got)
-          if (seen.insert(get(r, "id")).second) {
-            recent.push_back(r);
-            fresh = true;
-          }
-        if (got.size() < 12 || !fresh)
-          break;
-        q["cursor"] = get(got.back(), "id");
-      }
+      if (count("running") || count("stopping") || count("queued"))
+        recent = v.client->jobs(48);
       if (count("blocked") || count("review"))
-        inbox = v.client->ask("inbox", {{"limit", "12"}});
+        inbox = v.client->ask("inbox");
     } catch (const std::exception &) {
       // The counts below still come from the status row.
     }
@@ -905,9 +891,9 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
   else if (op == "init") {
     const bool here = v.coordinator == "local";
     out << "Project " << clean(v.project, false) << " is ready. Its jobs run on "
-        << (here ? "this computer" : clean(v.coordinator, false)) << (!here && v.shown == 1 ? " and on this computer" : "")
+        << (here ? "this computer" : clean(v.coordinator, false)) << (!here && v.service == 1 ? " and on this computer" : "")
         << ".\n";
-    if (v.shown == 2)
+    if (v.service == 2)
       out << "Nothing runs jobs on this computer yet. Start a worker yourself, for example:\n"
           << "  orc worker -- PROGRAM '{prompt}'\n";
     if (st.tty)
@@ -1441,7 +1427,7 @@ const std::vector<Command> &commands() {
       {"worker", "Services", "-- PROGRAM", "Run jobs on this machine, usually as a service",
        "orc worker [--name NAME] [--agent NAMES] [--tags TAGS] [--concurrency N] [--once]\n"
        "          [--chats] [--join] [--host SSH_ALIAS] [--drain] [--push] [--timeout SECONDS]\n"
-       "          [--log-bytes N] [--machine-slots N] [--gpu-slots N]\n"
+       "          [--machine-slots N] [--gpu-slots N]\n"
        "          [--connect USER@SERVER] [--save COMMAND] [--auto-merge --check PROGRAM]\n"
        "          -- PROGRAM ARGS...",
        "An argument that is exactly {prompt} becomes the job's prompt.\n"
@@ -1610,19 +1596,13 @@ void follow_logs(const Client &c, const Style &st, Row p) {
     std::this_thread::sleep_for(2s);
   }
   const string run = p["run"];
-  string after = "0", rest;
+  string rest;
   bool ended = false;
   for (int passes = 0; passes < 2;) {
-    for (;;) {
-      auto rows = c.ask("logs", {{"id", id}, {"run", run}, {"after", after}});
-      for (const auto &r : rows) {
-        const auto bytes = decode(r.at("chunk"));
-        std::cout << (raw ? bytes : plain_lines(rest, bytes));
-        after = r.at("id");
-      }
-      if (rows.size() < 32)
-        break;
-    }
+    c.logs(p, [&](const Row &r) {
+      const auto bytes = decode(r.at("chunk"));
+      std::cout << (raw ? bytes : plain_lines(rest, bytes));
+    });
     if (!ended) {
       auto task = c.ask("show", {{"id", id}});
       ended = task.empty() || get(task.front(), "run") != run || get(task.front(), "run_status") != "running";

@@ -3,9 +3,7 @@
 
 namespace orc {
 namespace {
-bool here(const string &branch) {
-  return !exec({"git", "show-ref", "--verify", "--quiet", "refs/heads/" + branch}).code;
-}
+bool here(const string &branch) { return has_ref("refs/heads/" + branch); }
 // Jobs on this computer share this clone. The server keeps the branches of its own, and a
 // session that is opened again adds to them after we already have a copy.
 bool on_server(const Client &c, const Row &t) { return hosted(c) && t.at("host") == "."; }
@@ -18,14 +16,11 @@ string tip_of(const Client &c, const Row &t) {
   // A tag may have the same short name. Review and merge the exact branch tip.
   return git(".", {"rev-parse", "--verify", "refs/heads/" + branch + "^{commit}"});
 }
-bool contains(const string &commit) {
-  return !exec({"git", "merge-base", "--is-ancestor", commit, "HEAD"}).code;
-}
 // Non-fast-forward merges can overwrite ignored files even with
 // --no-overwrite-ignore. Check just the incoming additions, including
 // renames and paths blocked by a local file in place of a directory.
 void protect_local_files(const string &candidate) {
-  const auto root = git(".", {"rev-parse", "--show-toplevel"});
+  const auto root = toplevel();
   std::istringstream added(git(root, {"diff", "--no-renames", "--diff-filter=A", "--name-only",
                                     "-z", "HEAD..." + candidate, "--"}));
   const Args list{"--literal-pathspecs", "ls-files", "--others", "--directory", "--no-empty-directory", "--"};
@@ -61,7 +56,7 @@ int diff(const Client &c, const Row &t, bool stat) {
   if (t.at("run_status") == "running")
     std::cerr << "Job " << t.at("id") << " is still working. This shows only what it has committed.\n";
   const auto &base = t.at("base");
-  require(base.size() >= 40 && base.find_first_not_of("0123456789abcdef") == string::npos, "invalid base");
+  require(is_commit(base), "invalid base");
   Args cmd{"git", "diff"};
   if (stat)
     cmd.push_back("--stat");
@@ -127,13 +122,8 @@ Row follow_up(const Client &c, const Row &t, const string &text) {
       machine = tag.substr(1);
     else
       tags += (tags.empty() ? "" : ",") + tag;
-  auto part = [](const string &title, string body) {
-    if (size_t end = 16000; body.size() > end) {
-      while ((body[end] & 0xC0) == 0x80) // not inside a character
-        --end;
-      body.resize(end);
-    }
-    return body.empty() ? "" : "\n\n" + title + ":\n" + body;
+  auto part = [](const string &title, const string &body) {
+    return body.empty() ? "" : "\n\n" + title + ":\n" + clip(body, 16000);
   };
   return {{"agent", t.at("agent")}, {"model", t.at("model")}, {"machine", machine}, {"tags", tags},
           {"base", tip.empty() ? git(".", {"rev-parse", "HEAD"}) : tip}, {"branch", tip.empty() ? "" : branch},

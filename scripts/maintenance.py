@@ -18,7 +18,7 @@ from contextlib import closing, ExitStack
 
 
 def verify(db):
-    if db.execute("pragma user_version").fetchone()[0] not in (2, 3):
+    if db.execute("pragma user_version").fetchone()[0] != 3:
         raise ValueError("unsupported Orc version")
     if db.execute("pragma integrity_check").fetchall() != [("ok",)]:
         raise ValueError("integrity check failed")

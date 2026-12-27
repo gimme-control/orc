@@ -15,7 +15,7 @@ struct Process::Impl {
   bool group = false;
   std::optional<int> result;
   Impl(const Args &args, const fs::path &cwd, const Environment &vars, const fs::path &out,
-       const fs::path &in, bool tty, bool combine, int stream, bool foreground, const fs::path &error) {
+       bool tty, bool combine, int stream, bool foreground, const fs::path &error) {
     Args storage;
     for (auto e = environ; *e; ++e) {
       string item(*e);
@@ -71,8 +71,7 @@ struct Process::Impl {
         check(posix_spawn_file_actions_adddup2(&actions, stream, STDIN_FILENO));
         check(posix_spawn_file_actions_adddup2(&actions, stream, STDOUT_FILENO));
       } else {
-        check(posix_spawn_file_actions_addopen(&actions, 0, in.empty() ? "/dev/null" : in.c_str(),
-                                               O_RDONLY, 0));
+        check(posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0));
         check(posix_spawn_file_actions_addopen(&actions, 1, out.c_str(),
                                                O_CREAT | O_TRUNC | O_WRONLY, 0600));
         if (combine)
@@ -123,10 +122,9 @@ struct Process::Impl {
   }
 };
 Process::Process(const Args &args, const fs::path &cwd, const Environment &vars,
-                 const fs::path &out, const fs::path &in, bool tty, bool combine, int stream,
-                 bool foreground, const fs::path &error) {
+                 const fs::path &out, bool tty, bool combine, int stream, bool foreground, const fs::path &error) {
   require(!args.empty() && !args.front().empty(), "missing executable");
-  impl = std::make_unique<Impl>(args, cwd, vars, out, in, tty, combine, stream, foreground, error);
+  impl = std::make_unique<Impl>(args, cwd, vars, out, tty, combine, stream, foreground, error);
 }
 Process::~Process() = default;
 std::optional<int> Process::poll() { return impl->poll(false); }
@@ -160,10 +158,10 @@ void Process::pause(bool paused) {
     fail(strerror(errno));
 }
 int terminal(const Args &args) {
-  return Process(args, fs::current_path(), {}, {}, {}, true).wait();
+  return Process(args, fs::current_path(), {}, {}, true).wait();
 }
 thread_local const std::atomic_bool *cancel_git = nullptr;
-Result exec(const Args &args, const string &input) {
+Result exec(const Args &args) {
   fs::create_directories(home / "tmp");
   auto dir = home / "tmp" / nonce();
   require(fs::create_directory(dir), "cannot create scratch directory");
@@ -174,15 +172,8 @@ Result exec(const Args &args, const string &input) {
       fs::remove_all(path, ec);
     }
   } temp{dir};
-  auto out = dir / "out", in = dir / "in";
-  if (!input.empty()) {
-    std::ofstream f(in, std::ios::binary);
-    f << input;
-    f.close();
-    require(bool(f), "cannot write input");
-  }
-  Process child(args, fs::current_path(), {{"GIT_TERMINAL_PROMPT", "0"}}, out,
-                input.empty() ? fs::path{} : in, false, false, -1, false, dir / "err");
+  const auto out = dir / "out";
+  Process child(args, fs::current_path(), {{"GIT_TERMINAL_PROMPT", "0"}}, out, false, false, -1, false, dir / "err");
   auto code = child.wait(args.front() == "git" ? cancel_git : nullptr);
   auto size = fs::file_size(out);
   require(size <= 16777216, "command output too large");
@@ -207,5 +198,24 @@ string git(const fs::path &repo, Args args) {
   Args cmd{"git", "-C", repo.string()};
   cmd.insert(cmd.end(), args.begin(), args.end());
   return checked(cmd);
+}
+bool has_ref(const string &ref) { return !exec({"git", "show-ref", "--verify", "--quiet", ref}).code; }
+bool contains(const string &commit, const string &in) {
+  return !exec({"git", "merge-base", "--is-ancestor", commit, in}).code;
+}
+string toplevel() { return git(".", {"rev-parse", "--show-toplevel"}); }
+string checkout_root() {
+  const auto root = toplevel(), own = fs::weakly_canonical(home).string();
+  require(own != root && !own.starts_with(root + "/"), "ORC_HOME inside repository");
+  return root;
+}
+void save(const fs::path &path, const string &text) {
+  fs::create_directories(path.parent_path());
+  const auto tmp = path.parent_path() / nonce();
+  std::ofstream file(tmp, std::ios::binary);
+  file << text;
+  file.close();
+  require(bool(file), "cannot save " + path.string());
+  fs::rename(tmp, path);
 }
 } // namespace orc

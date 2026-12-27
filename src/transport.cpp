@@ -47,8 +47,7 @@ public:
     Socket remote{pair[1]};
     auto args = ssh();
     args.insert(args.end(), {"-T", host, ".local/bin/orc", "serve", "--project", project});
-    child = std::make_unique<Process>(args, fs::current_path(), Environment{}, fs::path{},
-                                      fs::path{}, false, false, remote.fd);
+    child = std::make_unique<Process>(args, fs::current_path(), Environment{}, fs::path{}, false, false, remote.fd);
   }
   ~Channel() {
     shutdown(local.fd, SHUT_WR);

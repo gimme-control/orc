@@ -263,23 +263,11 @@ esac''')
         self.orc("init")
         self.assertEqual(self.rows("status")[0]["coordinator"], SERVER)
 
-    def test_init_takes_over_a_project_from_an_older_orc(self):
-        """Older versions used GitHub and an SSH alias for each project."""
-        github = self.tmp/"github.git"
-        self.git("clone", "-q", "--bare", self.repo, github)
-        clone = self.project()/"state/repos/My-App"
-        self.git("clone", "-q", github, clone)
-        self.git("config", "core.sshCommand", "ssh -i /nowhere", cwd=clone)
-        self.git("branch", "orc/orc-1-1-old", cwd=clone)
+    def test_init_follows_the_login_whatever_the_project_used_before(self):
         (self.laptop/".local/state/orc/routes").mkdir(parents=True)
         (self.laptop/".local/state/orc/routes/My-App").write_text("orc-old-alias\n")
         self.ready()
         self.assertEqual(self.rows("status")[0]["coordinator"], SERVER)
-        self.assertIn("orc/orc-1-1-old", self.git("branch", "--list", cwd=self.project()/"repo.git"))
-        self.orc("run", "x")
-        self.server_worker("echo new > made")
-        self.orc("merge", 1)
-        self.assertNotIn("orc-1-", self.git("branch", "--list", cwd=github))
 
     def test_jobs_without_permission_cannot_change_the_login(self):
         for args in (("login", SERVER), ("init",)):

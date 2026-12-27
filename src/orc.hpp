@@ -6,6 +6,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -64,6 +65,18 @@ inline string project_name(const string &s) {
   require(s != "." && s != "..", "invalid name: " + s);
   return name(s);
 }
+inline bool is_commit(const string &s) {
+  return (s.size() == 40 || s.size() == 64) && s.find_first_not_of("0123456789abcdef") == string::npos;
+}
+// At most SIZE bytes of UTF-8, without half a character at the end.
+inline string clip(string s, size_t size) {
+  if (s.size() > size) {
+    while (size && (s[size] & 0xC0) == 0x80)
+      --size;
+    s.resize(size);
+  }
+  return s;
+}
 inline Row build_info() {
   return {{"version", ORC_VERSION}, {"revision", ORC_REVISION}, {"protocol", "1"}};
 }
@@ -78,6 +91,10 @@ struct Options {
 struct Client {
   string host, project, token, worker;
   Rows ask(string op, Row data = {}) const;
+  // These ask as often as it takes.
+  Rows jobs(size_t most = 0) const; // the newest first, 0 for all
+  Rows workers() const;
+  void logs(Row &from, const std::function<void(const Row &)> &use) const; // moves FROM behind what it has read
 };
 extern fs::path home, exe;
 string quote(const string &);
@@ -96,9 +113,14 @@ struct Result {
 };
 // The execution thread owns this pointer only while supervising one attempt.
 extern thread_local const std::atomic_bool *cancel_git;
-Result exec(const Args &, const string &input = {});
+Result exec(const Args &);
 string checked(const Args &);
 string git(const fs::path &, Args);
+bool has_ref(const string &ref);
+bool contains(const string &commit, const string &in = "HEAD");
+string toplevel();
+string checkout_root(); // the same, for a command that writes there. ORC_HOME must be somewhere else
+void save(const fs::path &, const string &text); // all of it or nothing
 int terminal(const Args &);
 // ssh without a password prompt. Short commands share one connection, which stays open for
 // half a minute. A worker has its own, so that one lost connection ends nothing else.
@@ -112,8 +134,8 @@ class Process {
 
 public:
   Process(const Args &, const fs::path &cwd, const Environment &, const fs::path &output,
-          const fs::path &input = {}, bool interactive = false, bool combine = true,
-          int stream = -1, bool foreground = false, const fs::path &error = {});
+          bool interactive = false, bool combine = true, int stream = -1, bool foreground = false,
+          const fs::path &error = {});
   ~Process();
   Process(const Process &) = delete;
   std::optional<int> poll();

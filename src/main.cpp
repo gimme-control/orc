@@ -1,6 +1,8 @@
 #include "display.hpp"
 #include <cstring>
 #include <sys/stat.h>
+#include <tuple>
+#include <utility>
 
 namespace orc {
 fs::path home, exe;
@@ -49,7 +51,7 @@ string default_name() {
   auto saved = exec({"git", "config", "--local", "--get", "orc.project"}).out;
   if (!saved.empty())
     return saved.substr(0, saved.find('\n'));
-  string found = fs::path(git(".", {"rev-parse", "--show-toplevel"})).filename();
+  string found = fs::path(toplevel()).filename();
   for (auto &ch : found)
     if (!isalnum(static_cast<unsigned char>(ch)) && !strchr("_.-", ch))
       ch = '-';
@@ -63,25 +65,409 @@ void check_name(const string &project) {
   if (!std::getline(file, line))
     return;
   const auto other = parse(line).at("repo");
-  if (other == git(".", {"rev-parse", "--show-toplevel"}))
+  if (other == toplevel())
     return;
   auto theirs = exec({"git", "-C", other, "rev-list", "--max-parents=0", "HEAD"});
   if (!theirs.code && theirs.out.find(first_commit()) == string::npos)
     fail("name taken: " + project);
 }
-// A job with its history, which the coordinator sends as JSON inside a field.
-string nested(Row job) {
-  string history;
-  for (const string part : {"thread", "runs", "events"})
-    if (auto found = job.extract(part))
-      history += "," + quote(part) + ":" + found.mapped();
-  const auto own = json(job);
-  return own.substr(0, own.size() - 1) + history + "}";
-}
 // On the server every project has its own database.
 void at_home(const string &project) {
   if (env("ORC_HOME").empty() && fs::is_directory(project_home(project)))
     home = project_home(project);
+}
+// The project that orc init saved in this repository, or an empty name. Nothing outside of one.
+std::optional<string> saved_project() {
+  // -z separates entries even when an invalid value contains a newline.
+  const auto config = exec({"git", "config", "--local", "-z", "--get-regexp", "^orc[.]project$"});
+  if (config.code != 0 && config.code != 1)
+    return {};
+  string project;
+  std::istringstream entries(config.out);
+  for (string entry; std::getline(entries, entry, '\0');) {
+    require(entry.starts_with("orc.project\n"), "missing value in Orc configuration");
+    project = name(entry.substr(12));
+  }
+  return project;
+}
+
+// One command that was typed, and the project it is about.
+struct Call {
+  const string op;
+  Options o;
+  const Style st;
+  const bool machine; // --json
+  Client c;
+  const bool agent; // typed inside a job
+  bool named = false; // the project came with --project, not from this folder
+  bool here = false;  // init --here
+  fs::path route{};   // the file that says where its coordinator is
+  Row p{};            // what the coordinator is asked
+  View view{};
+};
+
+// False if there is no project here yet, so all that orc can do is say how to start.
+bool find_project(Call &k) {
+  auto &project = k.c.project;
+  if (k.op == "init") {
+    require(!exec({"git", "rev-parse", "--show-toplevel"}).code, "not a Git repository");
+    require(!exec({"git", "rev-parse", "--verify", "HEAD"}).code, "no commit yet");
+    if (project.empty())
+      project = k.o.args.empty() ? default_name() : k.o.pop();
+    error_context().id = project;
+    project_name(project);
+    require(project.front() != '.' && project.find('@') == string::npos, "invalid name: " + project);
+    check_name(project);
+  }
+  k.named = !project.empty();
+  if (!k.named) {
+    const auto saved = saved_project();
+    if (k.op == "home" && (!saved || saved->empty()))
+      return false;
+    require(bool(saved), "cannot read Orc configuration");
+    project = *saved;
+  }
+  require(!project.empty(), "this folder is not an Orc project");
+  project_name(project);
+  if (k.named && (k.op == "run" || k.op == "chat" || k.op == "merge" || k.op == "diff" || k.op == "worker"))
+    check_name(project);
+  error_context().project = project;
+  return true;
+}
+void find_coordinator(Call &k, bool local) {
+  auto &host = k.c.host;
+  k.route = home / "routes" / k.c.project;
+  // init follows the login, whatever this project used before.
+  if (k.op == "init" && host.empty())
+    host = server();
+  if (local)
+    host.clear();
+  else if (!k.agent && host.empty() && fs::exists(k.route)) {
+    std::ifstream file(k.route);
+    require(bool(std::getline(file, host)), "cannot read pinned coordinator");
+    name(host);
+  }
+  if (host.empty() && !k.agent)
+    at_home(k.c.project);
+}
+
+// The one argument that is text. After -- it can look like an option.
+string text(Options &o) {
+  if (o.cmd.empty())
+    return o.pop();
+  require(o.cmd.size() == 1, "expected one text argument");
+  return std::exchange(o.cmd, {}).front();
+}
+void take_id(Call &k) { error_context().id = k.p["id"] = k.o.pop(); }
+void end(const Options &o) {
+  o.done();
+  require(o.cmd.empty(), "unexpected command");
+}
+// The job that the ID names.
+Row job(const Call &k) { return k.c.ask("show", {{"id", k.p.at("id")}}).at(0); }
+
+// Prints the answer to OP, which is what the coordinator calls the command.
+int answer(Call &k, const string &op, const Rows &rows) {
+  if (k.machine) {
+    // One at a time. All of them can be many megabytes.
+    const char *before = "[";
+    for (const auto &r : rows)
+      std::cout << std::exchange(before, ",") << json(r);
+    std::cout << (rows.empty() ? "[]\n" : "]\n");
+    return 0;
+  }
+  k.view.op = op;
+  k.view.request = k.p;
+  render(std::cout, k.st, k.view, rows);
+  return 0;
+}
+
+int init(Call &k) {
+  end(k.o);
+  const auto root = checkout_root();
+  const auto &project = k.c.project, &host = k.c.host;
+  if (hosted(k.c))
+    host_project(project);
+  const auto rows = k.c.ask("init");
+  git(".", {"config", "--local", "orc.project", project});
+  if (host.empty())
+    fs::remove(k.route);
+  else
+    save(k.route, host + "\n");
+  // Keep trusted checkout paths outside the repository. The generic desktop
+  // adapter only accepts a project name, never a caller-supplied directory.
+  save(home / "checkouts" / (project + ".json"), json(Row{{"repo", root}}));
+  // Never touch services for a database that is not the usual one.
+  if (env("ORC_HOME").empty() && (host.empty() || k.here))
+    k.view.service = work_here(project, host) ? 1 : 2;
+  return answer(k, "init", rows);
+}
+
+// A chat opens at once, here in this terminal.
+int open_chat(Call &k) {
+  const auto created = k.c.ask("chat", k.p).at(0);
+  const auto id = to_string(number(created.at("id")));
+  std::cout << "Chat " << id << ". Leave with Ctrl-b d, return with orc attach " << id << ".\n";
+  if (created.contains("warning"))
+    std::cout << "Chat queued. No worker started yet.\n";
+  if (!k.view.note.empty())
+    std::cout << k.view.note << '\n';
+  std::cout.flush();
+  k.p = {{"id", id}};
+  return k.st.tty ? attach(k.c, job(k), false) : 0;
+}
+
+// run and chat
+int submit(Call &k) {
+  auto [o, p] = std::tie(k.o, k.p);
+  const bool chat = k.op == "chat";
+  p["agent"] = o.get("--agent", "default");
+  p["model"] = o.get("--model");
+  p["machine"] = o.get("--machine");
+  p["request_id"] = o.get("--request-id");
+  p["tags"] = o.get("--requires");
+  p["private"] = o.flag("--private") ? "1" : "0";
+  const auto base = o.get("--base", "HEAD");
+  p["prompt"] = chat && o.args.empty() && o.cmd.empty() ? "" : text(o);
+  const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
+  require(!found.code, "invalid base: " + base);
+  p["base"] = found.out.substr(0, found.out.find('\n'));
+  if (!k.machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
+    k.view.note = "Your changes that are not committed are not part of this job.";
+  end(o);
+  if (hosted(k.c))
+    send_commit(k.c.project, p["base"]);
+  if (chat && !k.machine)
+    return open_chat(k);
+  const string op = chat ? "chat" : "assign";
+  return answer(k, op, k.c.ask(op, p));
+}
+
+// One word for people: answer a job that waits, leave a note on one that works, or go
+// on with one that has ended.
+int reply(Call &k) {
+  auto [o, p] = std::tie(k.o, k.p);
+  if (!k.agent)
+    p["request_id"] = o.get("--request-id");
+  if (!k.agent || o.args.size() + o.cmd.size() > 1)
+    take_id(k);
+  p["body"] = text(o);
+  end(o);
+  if (k.agent)
+    return answer(k, "reply", k.c.ask("reply", p));
+  const auto task = job(k);
+  const auto &status = task.at("status");
+  string op = "send", became = "noted", from; // for --json
+  if (status == "blocked" && task.at("run_status") == "running") {
+    op = "resume";
+    became = "answered";
+  } else if (status == "blocked")
+    k.view.note = "Its run has ended. Start it again with: orc retry " + p["id"];
+  else if (status != "queued" && status != "running" && status != "stopping") {
+    op = "assign";
+    became = "started";
+    if (k.named)
+      check_name(k.c.project);
+    require(p["body"].find_first_not_of(" \t\r\n") != string::npos, "empty message");
+    auto next = follow_up(k.c, task, p["body"]);
+    next["request_id"] = p["request_id"];
+    from = next.extract("branch").mapped();
+    k.view.note = "It continues job " + p["id"] + (from.empty() ? "." : ", from its changes. Merging it takes both.");
+    p = next;
+    if (hosted(k.c))
+      send_commit(k.c.project, p["base"]);
+  }
+  auto rows = k.c.ask(op, p);
+  rows.at(0)["reply"] = became;
+  rows.at(0)["from"] = from;
+  return answer(k, op, rows);
+}
+
+int close(Call &k) {
+  take_id(k);
+  k.p["body"] = k.o.args.empty() && k.o.cmd.empty() ? "Closed" : text(k.o);
+  end(k.o);
+  if (!k.machine)
+    k.view.note = unmerged(job(k));
+  return answer(k, "resolve", k.c.ask("resolve", k.p));
+}
+
+// diff and merge
+int review(Call &k) {
+  const bool stat = k.op == "diff" && k.o.flag("--stat");
+  take_id(k);
+  end(k.o);
+  require(!k.machine, k.op + " has no --json");
+  const auto task = job(k);
+  if (k.op == "diff")
+    return diff(k.c, task, stat);
+  std::cout << merge(k.c, task, title_of(task.at("prompt"), true)) << '\n';
+  return 0;
+}
+
+int open_job(Call &k) {
+  const bool yes = k.o.flag("--yes");
+  take_id(k);
+  end(k.o);
+  return attach(k.c, job(k), yes);
+}
+
+int watch(Call &k) {
+  auto &p = k.p;
+  take_id(k);
+  error_context().run = p["run"] = k.o.get("--run");
+  p["tail"] = k.o.get("--tail");
+  p["after"] = "0";
+  end(k.o);
+  if (!k.machine && p["tail"].empty()) {
+    const auto task = job(k);
+    if (task.at("run_status") == "running" && task.at("interactive") == "1" && p["run"].empty())
+      return join(k.c, task, true);
+    require(task.at("policy") != "chat", "a chat has no log");
+    follow_logs(k.c, k.st, p);
+    return 0;
+  }
+  // Logs on a terminal are cleaned. Piped logs stay byte for byte.
+  const bool readable = !k.machine && k.st.tty;
+  string rest;
+  bool any = false;
+  k.c.logs(p, [&](const Row &r) {
+    if (k.machine)
+      std::cout << (any ? "," : "[") << json(r);
+    else if (const auto bytes = decode(r.at("chunk")); readable)
+      std::cout << plain_lines(rest, bytes);
+    else
+      std::cout << bytes;
+    any = true;
+  });
+  if (k.machine)
+    std::cout << (any ? "]\n" : "[]\n");
+  else if (readable)
+    std::cout << (!rest.empty() ? plain_lines(rest, "\n") : any ? "" : "No output yet.\n");
+  return 0;
+}
+
+int log(Call &k) {
+  const auto bound = k.o.get("--limit");
+  // A terminal shows a screenful by default. Scripts and --json still get everything.
+  const bool screen = !k.machine && k.st.tty && bound.empty();
+  const int limit = screen ? 21 : bound.empty() ? 0 : number(bound, 1, 10000);
+  end(k.o);
+  auto rows = k.c.jobs(limit);
+  k.view.more = screen && rows.size() == 21;
+  if (k.view.more)
+    rows.pop_back();
+  return answer(k, "list", rows);
+}
+
+int workers(Call &k) {
+  end(k.o);
+  return answer(k, "workers", k.c.workers());
+}
+// status and doctor. orc on its own is the status followed by common commands.
+int status(Call &k) {
+  end(k.o);
+  const string op = k.op == "doctor" ? "doctor" : "status";
+  auto rows = k.c.ask(op);
+  auto &info = rows.at(0);
+  info["coordinator"] = k.view.coordinator;
+  info["client_revision"] = ORC_REVISION;
+  info["build_match"] = info.at("revision") == ORC_REVISION ? "yes" : "no";
+  const auto all = k.c.workers();
+  rows.insert(rows.end(), all.begin(), all.end());
+  k.view.home = k.op == "home";
+  return answer(k, op, rows);
+}
+
+int show(Call &k) {
+  k.view.prompt = k.o.flag("--prompt");
+  if (!k.agent || !k.o.args.empty())
+    take_id(k);
+  k.p["full"] = "1";
+  end(k.o);
+  const auto rows = k.c.ask("show", k.p);
+  if (!k.machine)
+    return answer(k, "show", rows);
+  // Its history comes as JSON inside a field.
+  Row own = rows.at(0);
+  string history;
+  for (const string part : {"thread", "runs", "events"})
+    if (auto found = own.extract(part))
+      history += "," + quote(part) + ":" + found.mapped();
+  const auto fields = json(own);
+  std::cout << "[" << fields.substr(0, fields.size() - 1) << history << "}]\n";
+  return 0;
+}
+
+// An agent must not go on before the worker has seen the block and a person has answered.
+string await_answer(const Client &c) {
+  auto grace = std::chrono::steady_clock::now();
+  for (;;) {
+    std::this_thread::sleep_for(200ms);
+    Row now;
+    try {
+      now = c.ask("show", {{"full", "1"}}).at(0);
+    } catch (const Offline &) {
+      // The question is saved. After an outage the worker reports in first.
+      grace = std::chrono::steady_clock::now() + 60s;
+      std::this_thread::sleep_for(2s);
+      continue;
+    } catch (const Superseded &) {
+      if (std::chrono::steady_clock::now() >= grace)
+        throw;
+      std::this_thread::sleep_for(1s);
+      continue;
+    }
+    if (now.at("status") == "running") {
+      string said;
+      for (const auto &message : parse_rows(now.at("thread")))
+        if (message.at("sender") == "human/resume")
+          said = message.at("body");
+      return said;
+    }
+    require(now.at("status") == "blocked", "assignment interrupted before approval");
+  }
+}
+// stop, retry, block and memo
+int tell(Call &k) {
+  if (!k.agent)
+    take_id(k);
+  if (k.op == "block" || k.op == "memo")
+    k.p["body"] = text(k.o);
+  end(k.o);
+  auto rows = k.c.ask(k.op, k.p);
+  if (k.agent && k.op == "block")
+    rows.at(0)["answer"] = await_answer(k.c);
+  return answer(k, k.op, rows);
+}
+int work(Call &k) {
+  worker(k.c, k.o);
+  return 0;
+}
+
+const std::map<string, int (*)(Call &)> actions{
+    {"home", status}, {"status", status}, {"doctor", status}, {"workers", workers}, {"log", log},
+    {"show", show}, {"watch", watch}, {"run", submit}, {"chat", submit}, {"reply", reply},
+    {"stop", tell}, {"retry", tell}, {"block", tell}, {"memo", tell}, {"close", close},
+    {"diff", review}, {"merge", review}, {"attach", open_job}, {"init", init}, {"worker", work}};
+
+// The server end of a connection. A worker or a job on another machine gets a restricted one.
+int serve_requests(Options &o, const string &project) {
+  if (!project.empty())
+    project_name(project);
+  auto role = o.get("--worker");
+  if (!role.empty())
+    name(role);
+  if (o.flag("--mailbox")) {
+    require(role.empty(), "choose one role");
+    role = "#mail";
+  }
+  require(role.empty() || !project.empty(), "restricted serve needs --project");
+  o.done();
+  if (!project.empty())
+    at_home(project);
+  serve(role, project);
+  return 0;
 }
 } // namespace
 
@@ -89,38 +475,25 @@ int run(Args input) {
   if (!input.empty() && input.front() == "_pane")
     return pane(input);
   Options o(input);
-  bool machine = o.flag("--json");
-  error_context().raw = machine;
-  const bool verbose = o.flag("--verbose");
+  const bool machine = error_context().raw = o.flag("--json");
+  const Style st = detect_style(o.flag("--verbose"));
   bool help = o.flag("--help") || short_help(o);
-  const Style st = detect_style(verbose);
-  // As before, --json or --help without a command prints the usage.
-  if (o.args.empty() && (help || machine)) {
-    print_help(std::cout, st, "");
-    return 0;
-  }
-  bool local = o.flag("--local");
-  string op = o.args.empty() ? "home" : o.pop();
+  const bool local = o.flag("--local"), alone = o.args.empty();
+  const string op = alone ? "home" : o.pop();
   help = short_help(o) || help;
-  auto &failure = error_context();
-  failure.op = op;
-  // What the coordinator calls them.
-  static const std::map<string, string> words{
-      {"run", "assign"}, {"log", "list"}, {"watch", "logs"}, {"close", "resolve"}};
+  error_context().op = op;
   if (op == "help") {
     const bool all = o.flag("--all");
     print_help(std::cout, st, o.args.empty() ? "" : o.args.front(), all);
     return 0;
   }
-  require(op == "home" || find_command(op) != nullptr, "unknown command: " + op);
-  if (help) {
-    print_help(std::cout, st, op);
+  require(op == "home" || find_command(op), "unknown command: " + op);
+  // --json without a command prints the usage too.
+  const bool agent = !env("ORC_MAIL").empty();
+  if (help || (alone && machine) || (op == "home" && agent)) {
+    print_help(std::cout, st, op == "home" ? "" : op);
     return 0;
   }
-  if (auto word = words.find(op); word != words.end())
-    op = word->second;
-  const bool yes = op == "attach" && o.flag("--yes");
-  const bool stat = op == "diff" && o.flag("--stat");
   if (op == "version") {
     o.done();
     if (machine)
@@ -130,363 +503,27 @@ int run(Args input) {
     return 0;
   }
   if (op == "login") {
-    require(env("ORC_MAIL").empty(), "agent access denied");
+    require(!agent, "agent access denied");
     const auto host = o.args.empty() ? "" : o.pop();
     o.done();
     return login(host);
   }
-  Client c{o.get("--connect", env("ORC_CONNECT")),
-           o.get("--project", env("ORC_PROJECT")),
-           env("ORC_MAIL"),
-           {}};
-  bool agent = !c.token.empty();
-  if (agent && op == "home") {
-    print_help(std::cout, st, "");
-    return 0;
-  }
-  if (agent)
-    require(op == "memo" || op == "reply" || op == "block" || op == "show" || op == "list", "agent access denied");
-  if (op == "serve") {
-    if (!c.project.empty())
-      project_name(c.project);
-    auto w = o.get("--worker");
-    if (!w.empty())
-      name(w);
-    if (o.flag("--mailbox")) {
-      require(w.empty(), "choose one role");
-      w = "#mail";
-    }
-    require(w.empty() || !c.project.empty(), "restricted serve needs --project");
-    o.done();
-    if (!c.project.empty())
-      at_home(c.project);
-    serve(w, c.project);
-    return 0;
-  }
-  const bool here = op == "init" && o.flag("--here");
-  if (op == "init") {
-    require(!exec({"git", "rev-parse", "--show-toplevel"}).code, "not a Git repository");
-    require(!exec({"git", "rev-parse", "--verify", "HEAD"}).code, "no commit yet");
-    if (c.project.empty())
-      c.project = o.args.empty() ? default_name() : o.pop();
-    failure.id = c.project;
-    project_name(c.project);
-    require(c.project.front() != '.' && c.project.find('@') == string::npos, "invalid name: " + c.project);
-    check_name(c.project);
-  }
-  const bool from_repo = c.project.empty();
-  if (from_repo) {
-    // Read the project and route from the same config invocation. -z separates
-    // entries even when an invalid value contains a newline.
-    auto config = exec({"git", "config", "--local", "-z", "--get-regexp", "^orc[.]project$"});
-    const bool readable = config.code == 0 || config.code == 1;
-    if (!readable && op == "home") {
-      render_intro(std::cout, st);
-      return 0;
-    }
-    require(readable, "cannot read Orc configuration");
-    size_t start = 0;
-    while (start < config.out.size()) {
-      auto end = config.out.find('\0', start);
-      require(end != string::npos, "incomplete Orc configuration");
-      auto entry = config.out.substr(start, end-start);
-      if (entry.starts_with("orc.project\n"))
-        c.project = name(entry.substr(12));
-      else
-        fail("missing value in Orc configuration");
-      start = end+1;
-    }
-  }
-  if (c.project.empty() && op == "home") {
+  Client c{o.get("--connect", env("ORC_CONNECT")), o.get("--project", env("ORC_PROJECT")), env("ORC_MAIL"), {}};
+  require(!agent || op == "memo" || op == "reply" || op == "block" || op == "show" || op == "log", "agent access denied");
+  if (op == "serve")
+    return serve_requests(o, c.project);
+  Call k{op, o, st, machine, c, agent};
+  k.here = op == "init" && k.o.flag("--here");
+  if (!find_project(k)) {
     render_intro(std::cout, st);
     return 0;
   }
-  require(!c.project.empty(), "this folder is not an Orc project");
-  project_name(c.project);
-  const bool submit = op == "assign" || op == "chat";
-  if (!from_repo && (submit || op == "merge" || op == "diff" || op == "worker"))
-    check_name(c.project);
-  failure.project = c.project;
-  // `orc` on its own is the status summary followed by common commands.
-  const bool home_view = op == "home";
-  if (home_view)
-    op = "status";
-  auto route = home / "routes" / c.project;
-  // init follows the login, whatever this project used before.
-  if (op == "init" && c.host.empty())
-    c.host = server();
-  if (local)
-    c.host.clear();
-  else if (!agent && c.host.empty() && fs::exists(route)) {
-    std::ifstream file(route);
-    string host;
-    require(bool(std::getline(file, host)), "cannot read pinned coordinator");
-    c.host = name(host);
-  }
-  if (c.host.empty() && !agent)
-    at_home(c.project);
-  const string coordinator = c.host.empty() ? "local" : c.host;
-  View view;
-  view.op = op;
-  view.project = c.project;
-  view.coordinator = coordinator;
-  view.agent = agent;
-  view.home = home_view;
-  view.client = &c;
-  if (op == "worker") {
-    worker(c, o);
-    return 0;
-  }
-  const bool history = op == "list";
-  const auto bound = history ? o.get("--limit") : "";
-  int limit = bound.empty() ? 0 : number(bound, 1, 10000);
-  // A terminal shows a screenful by default. Scripts and --json still get everything.
-  if (!machine && st.tty && bound.empty() && history) {
-    view.shown = 20;
-    limit = view.shown + 1;
-  }
-  view.prompt = op == "show" && o.flag("--prompt");
-  Row p;
-  auto body = [&]() {
-    if (o.cmd.empty())
-      return o.pop();
-    require(o.cmd.size() == 1, "expected one text argument");
-    auto v = o.cmd.front();
-    o.cmd.clear();
-    return v;
-  };
-  if (submit) {
-    p["agent"] = o.get("--agent", "default");
-    p["model"] = o.get("--model");
-    p["machine"] = o.get("--machine");
-    p["request_id"] = o.get("--request-id");
-    p["tags"] = o.get("--requires");
-    p["private"] = o.flag("--private") ? "1" : "0";
-    const auto base = o.get("--base", "HEAD");
-    p["prompt"] = op == "chat" && o.args.empty() && o.cmd.empty() ? "" : body();
-    const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
-    require(!found.code, "invalid base: " + base);
-    p["base"] = found.out.substr(0, found.out.find('\n'));
-    if (!machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
-      view.note = "Your changes that are not committed are not part of this job.";
-  } else if (op == "init") {
-    auto root = git(".", {"rev-parse", "--show-toplevel"});
-    require(fs::weakly_canonical(home) != root &&
-                !fs::weakly_canonical(home).string().starts_with(root + "/"),
-            "ORC_HOME inside repository");
-  } else if (op != "list" && op != "workers" && op != "status" && op != "doctor") {
-    bool target = op == "show" && !o.args.empty();
-    if (op == "reply" && !agent)
-      p["request_id"] = o.get("--request-id");
-    if (op == "reply")
-      target = o.args.size() + o.cmd.size() > 1;
-    if (!agent || target) {
-      p["id"] = o.pop();
-      failure.id = p["id"];
-    }
-    if (op == "show")
-      p["full"] = "1";
-    if (op == "logs") {
-      p["run"] = o.get("--run");
-      p["tail"] = o.get("--tail");
-      p["after"] = "0";
-      failure.run = p["run"];
-    }
-    if (op == "memo" || op == "reply" || op == "block" || op == "resolve")
-      p["body"] = op == "resolve" && o.args.empty() && o.cmd.empty() ? "Closed" : body();
-  }
-  o.done();
-  require(o.cmd.empty(), "unexpected command");
-  if (op == "init" && hosted(c))
-    host_project(c.project);
-  if (op == "diff" || op == "merge") {
-    require(!machine, op + " has no --json");
-    const auto task = c.ask("show", p).at(0);
-    if (op == "diff")
-      return diff(c, task, stat);
-    std::cout << merge(c, task, title_of(task.at("prompt"), true)) << '\n';
-    return 0;
-  }
-  // One word for people: answer a job that waits, leave a note on one that works, or go
-  // on with one that has ended.
-  string reply, from; // what became of it, for --json
-  if (op == "reply" && !agent) {
-    const auto task = c.ask("show", {{"id", p["id"]}}).at(0);
-    const auto &status = task.at("status");
-    const bool waits = status == "blocked";
-    if (waits || status == "queued" || status == "running" || status == "stopping") {
-      op = waits && task.at("run_status") == "running" ? "resume" : "send";
-      reply = op == "resume" ? "answered" : "noted";
-      if (waits && op == "send")
-        view.note = "Its run has ended. Start it again with: orc retry " + p["id"];
-    } else {
-      op = "assign";
-      reply = "started";
-      if (!from_repo)
-        check_name(c.project);
-      require(p["body"].find_first_not_of(" \t\r\n") != string::npos, "empty message");
-      auto next = follow_up(c, task, p["body"]);
-      next["request_id"] = p["request_id"];
-      from = next["branch"];
-      next.erase("branch");
-      view.note = "It continues job " + p["id"] + (from.empty() ? "." : ", from its changes. Merging it takes both.");
-      p = next;
-    }
-    view.op = op;
-  }
-  if ((op == "assign" || op == "chat") && hosted(c))
-    send_commit(c.project, p["base"]);
-  if (op == "resolve" && !machine) {
-    if (auto left = unmerged(c.ask("show", p).at(0)); !left.empty())
-      view.note = left;
-  }
-  if (op == "chat" && !machine) {
-    const auto created = c.ask("chat", p).at(0);
-    const auto id = to_string(number(created.at("id")));
-    std::cout << "Chat " << id << ". Leave with Ctrl-b d, return with orc attach " << id << ".\n";
-    if (created.contains("warning"))
-      std::cout << "Chat queued. No worker started yet.\n";
-    if (!view.note.empty())
-      std::cout << view.note << '\n';
-    std::cout.flush();
-    if (!st.tty)
-      return 0;
-    p = {{"id", id}};
-    op = "attach";
-  }
-  if (op == "attach")
-    return attach(c, c.ask("show", p).at(0), yes);
-  if (op == "logs" && !machine && p["tail"].empty()) {
-    const auto task = c.ask("show", {{"id", p["id"]}}).at(0);
-    if (task.at("run_status") == "running" && task.at("interactive") == "1" && p["run"].empty())
-      return join(c, task, true);
-    require(task.at("policy") != "chat", "a chat has no log");
-    follow_logs(c, st, p);
-    return 0;
-  }
-  // Logs on a terminal are cleaned. Piped logs stay byte for byte.
-  const bool readable = op == "logs" && !machine && st.tty;
-  string log;
-  Rows shown;
-  int count = 0;
-  while (true) {
-    const int batch = limit ? std::min(12, limit - count) : 12;
-    p["skip"] = to_string(count); // legacy coordinators still understand offsets
-    if (history)
-      p["limit"] = to_string(batch);
-    auto rows = c.ask(op, p);
-    if (!reply.empty()) {
-      rows.at(0)["reply"] = reply;
-      rows.at(0)["from"] = from;
-    }
-    if (history && rows.size() > size_t(batch))
-      rows.resize(batch);
-    if (history && !rows.empty())
-      p["cursor"] = rows.back().at("id");
-    if (op == "status" || op == "doctor") {
-      auto &info = rows.at(0);
-      info["coordinator"] = coordinator;
-      info["client_revision"] = ORC_REVISION;
-      info["build_match"] = info.at("revision") == ORC_REVISION ? "yes" : "no";
-      for (int skip = 0;; skip += 12) {
-        auto page = c.ask("workers", {{"skip", to_string(skip)}});
-        rows.insert(rows.end(), page.begin(), page.end());
-        if (page.size() < 12)
-          break;
-      }
-    }
-    // Agent callers must not return success while waiting for the worker to observe the block.
-    if (agent && op == "block") {
-      auto grace = std::chrono::steady_clock::now();
-      for (;;) {
-        std::this_thread::sleep_for(200ms);
-        Row now;
-        try {
-          now = c.ask("show", {{"full", "1"}}).at(0);
-        } catch (const Offline &) {
-          // The question is saved. After an outage the worker reports in first.
-          grace = std::chrono::steady_clock::now() + 60s;
-          std::this_thread::sleep_for(2s);
-          continue;
-        } catch (const Superseded &) {
-          if (std::chrono::steady_clock::now() >= grace)
-            throw;
-          std::this_thread::sleep_for(1s);
-          continue;
-        }
-        if (now.at("status") == "running") {
-          for (const auto &message : parse_rows(now.at("thread")))
-            if (message.at("sender") == "human/resume")
-              rows.at(0)["answer"] = message.at("body");
-          break;
-        }
-        require(now.at("status") == "blocked", "assignment interrupted before approval");
-      }
-    }
-    if (op == "init") {
-      git(".", {"config", "--local", "orc.project", c.project});
-      if (c.host.empty())
-        fs::remove(route);
-      else {
-        fs::create_directories(route.parent_path());
-        auto tmp = route.parent_path() / nonce();
-        std::ofstream file(tmp);
-        file << name(c.host) << "\n";
-        file.close();
-        require(bool(file), "cannot persist coordinator");
-        fs::rename(tmp, route);
-      }
-      // Keep trusted checkout paths outside the repository. The generic desktop
-      // adapter only accepts a project name, never a caller-supplied directory.
-      auto registry = home / "checkouts";
-      fs::create_directories(registry);
-      auto tmp = registry / nonce();
-      std::ofstream file(tmp);
-      file << json(Row{{"repo", git(".", {"rev-parse", "--show-toplevel"})}});
-      file.close();
-      require(bool(file), "cannot persist checkout");
-      fs::rename(tmp, registry / (c.project + ".json"));
-      // Never touch services for a database that is not the usual one.
-      if (env("ORC_HOME").empty() && (c.host.empty() || here))
-        view.shown = work_here(c.project, c.host) ? 1 : 2;
-    }
-    if (machine && !count)
-      std::cout << "[";
-    for (auto &r : rows) {
-      if (machine)
-        std::cout << (count ? "," : "") << (op == "show" ? nested(r) : json(r));
-      else if (op == "logs") {
-        auto bytes = decode(r.at("chunk"));
-        std::cout << (readable ? plain_lines(log, bytes) : bytes);
-      } else
-        shown.push_back(r);
-      ++count;
-    }
-    if ((limit && count >= limit) || op == "status" || op == "doctor" || rows.size() < (op == "logs" ? 32u : 12u))
-      break;
-    if (op == "logs") {
-      p["after"] = rows.back()["id"];
-      p["run"] = rows.back().at("run");
-    }
-  }
-  if (machine) {
-    std::cout << "]\n";
-    return 0;
-  }
-  if (op == "logs") {
-    if (readable && !log.empty())
-      std::cout << plain_lines(log, "\n");
-    else if (readable && !count)
-      std::cout << "No output yet.\n";
-    return 0;
-  }
-  if (view.shown && int(shown.size()) > view.shown) {
-    view.more = true;
-    shown.resize(size_t(view.shown));
-  }
-  view.request = p;
-  render(std::cout, st, view, shown);
-  return 0;
+  find_coordinator(k, local);
+  k.view.project = k.c.project;
+  k.view.coordinator = k.c.host.empty() ? "local" : k.c.host;
+  k.view.agent = agent;
+  k.view.client = &k.c;
+  return actions.at(op)(k);
 }
 } // namespace orc
 int main(int argc, char **argv) {

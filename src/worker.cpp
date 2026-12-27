@@ -5,8 +5,6 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
-#include <sys/stat.h>
-#include <poll.h>
 #include <cerrno>
 
 namespace orc {
@@ -100,84 +98,7 @@ struct Config {
   string save;
   string mailbox, target;
   bool merge, push;
-  int timeout, log_limit, idle;
-};
-
-// Drain excess output instead of closing the stream and killing the job
-// with SIGPIPE. Jobs write to this FIFO.
-class Capture {
-  fs::path fifo;
-  int fd = -1;
-  std::jthread reader;
-  std::ofstream file;
-  size_t remaining;
-  std::atomic_bool failed = false;
-
-  void drain(std::stop_token stop) {
-    bool marked = false;
-    char buf[32768];
-    pollfd source{fd, POLLIN, 0};
-    while (true) {
-      auto n = read(fd, buf, sizeof(buf));
-      if (n < 0 && errno == EINTR)
-        continue;
-      if (n < 0 && errno == EAGAIN) {
-        if (stop.stop_requested())
-          return;
-        poll(&source, 1, 20);
-        continue;
-      }
-      if (n <= 0) {
-        failed = true;
-        return;
-      }
-      if (marked)
-        continue;
-      const auto keep = std::min(remaining, size_t(n));
-      file.write(buf, keep);
-      remaining -= keep;
-      if (keep < size_t(n)) {
-        file << "\n[Orc: output truncated at configured byte limit]\n";
-        marked = true;
-      }
-      file.flush();
-      if (!file)
-        failed = true;
-    }
-  }
-
-public:
-  Capture(fs::path &output, int limit) : remaining(limit) {
-    if (!limit)
-      return;
-    file.open(output, std::ios::binary);
-    require(bool(file), "cannot create log");
-    fifo = output.string() + ".fifo";
-    require(mkfifo(fifo.c_str(), 0600) == 0, "cannot create log pipe");
-    fd = open(fifo.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-      unlink(fifo.c_str());
-      fail("cannot open log pipe");
-    }
-    try {
-      output = fifo;
-      reader = std::jthread([this](std::stop_token stop) { drain(stop); });
-    } catch (...) {
-      close(fd);
-      unlink(fifo.c_str());
-      throw;
-    }
-  }
-  void finish() {
-    if (reader.joinable()) {
-      reader.request_stop();
-      reader.join();
-      close(fd);
-      unlink(fifo.c_str());
-    }
-  }
-  void check() const { require(!failed, "log capture failed"); }
-  ~Capture() { finish(); }
+  int timeout, idle;
 };
 
 Args tmux(const string &label, Args args) {
@@ -328,14 +249,7 @@ struct Attempt {
     }
     return false;
   }
-  int command(Args args, bool tty, fs::path output) {
-    Capture capture(output, open ? 0 : cfg.log_limit);
-    int rc = supervise_command(args, tty, output, capture);
-    capture.finish();
-    capture.check();
-    return rc;
-  }
-  int supervise_command(const Args &args, bool tty, const fs::path &output, const Capture &capture) {
+  int command(const Args &args, bool tty, const fs::path &output) {
     Environment vars{{"ORC_BIN", exe},
                      {"ORC_HOME", home},
                      {"ORC_ID", job["id"]},
@@ -397,7 +311,6 @@ struct Attempt {
     auto next = Clock::now();
     auto delay = 5ms;
     while (!stop()) {
-      capture.check();
       if (!tty) {
         std::lock_guard lock(control);
         if (auto rc = child->poll()) {
@@ -565,24 +478,15 @@ struct Attempt {
     while (title.find_first_not_of("# \t\r") == string::npos && std::getline(lines, title))
       ;
     title.erase(0, std::min(title.size(), title.find_first_not_of("# \t")));
-    if (title.size() > 72) {
-      size_t end = 69;
-      while ((title[end] & 0xC0) == 0x80) // not inside a character
-        --end;
-      title = title.substr(0, end) + "...";
-    }
+    if (title.size() > 72)
+      title = clip(title, 69) + "...";
     if (title.empty())
       title = (job["policy"] == "chat" ? "Chat " : "Job ") + job["id"];
     return title + (why.empty() ? "" : " (" + why + ")") + "\n\n" + said + "\n\nOrc: " + lease.project + "/" + job["id"];
   }
   string wrote() { return lease.ask("beat", {{"report", "1"}}).at(0).at("memo"); }
-  static string shortened(string text) {
-    if (size_t end = 60000; text.size() > end) {
-      while (end && (text[end] & 0xC0) == 0x80) // not inside a character
-        --end;
-      text = text.substr(0, end) + "\n[Orc: message truncated]";
-    }
-    return text;
+  static string shortened(const string &text) {
+    return text.size() > 60000 ? clip(text, 60000) + "\n[Orc: message truncated]" : text;
   }
   // The agent's last message becomes the memo, word for word, unless it wrote one.
   void report() {
@@ -676,12 +580,7 @@ struct Attempt {
             {"project", lease.project}, {"worker", lease.worker}};
     for (auto key : {"id", "run", "session", "mail", "token"})
       row[key] = job.at(key);
-    auto tmp = dir / "result.tmp";
-    std::ofstream file(tmp, std::ios::binary);
-    file << json(row);
-    file.close();
-    require(bool(file), "cannot save the result");
-    fs::rename(tmp, kept());
+    save(kept(), json(row));
   }
   // Safe to repeat from any point. While offline, wait for the connection.
   void deliver(const string &outcome, bool patient) {
@@ -801,7 +700,7 @@ int pane(Args input) {
       std::this_thread::sleep_for(30ms);
     if (stopped())
       return 130;
-    Process job(args, fs::current_path(), {}, {}, {}, true, true, -1, true);
+    Process job(args, fs::current_path(), {}, {}, true, true, -1, true);
     bool paused = false;
     rc = 130;
     while (!stopped()) {
@@ -837,7 +736,6 @@ void worker(Client c, Options o) {
   Config cfg{};
   cfg.client = c;
   cfg.timeout = number(o.get("--timeout", env("ORC_JOB_TIMEOUT", "0")), 0, 604800);
-  cfg.log_limit = number(o.get("--log-bytes", env("ORC_LOG_BYTES", "0")), 0);
   cfg.idle = number(env("ORC_CHAT_IDLE", "3600"), 0);
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
@@ -872,11 +770,7 @@ void worker(Client c, Options o) {
     return;
   }
   require(!cfg.cmd.empty(), "expected -- PROGRAM ARGS");
-  auto root = git(".", {"rev-parse", "--show-toplevel"});
-  fs::current_path(root);
-  require(fs::weakly_canonical(home) != root &&
-              !fs::weakly_canonical(home).string().starts_with(root + "/"),
-          "ORC_HOME inside repository");
+  fs::current_path(checkout_root());
   if (cfg.merge)
     cfg.target = git(".", {"symbolic-ref", "HEAD"});
   std::signal(SIGINT, [](int) { quitting = true; });
