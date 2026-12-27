@@ -421,7 +421,7 @@ class Daily(Base):
 
     def test_oracle_chat_runs_inside_agent_copy(self):
         self.oracle_job(job=False)
-        self.tool("codex", """assert sys.argv[1:] == ['--model', 'example']
+        self.tool("codex", """assert sys.argv[1:] == ['--no-daemon', '--model', 'example']
 assert os.isatty(0) and 'ORC_MAIL' not in os.environ
 assert Path.cwd().parent.parent == d/'agents/jobs'
 Path('answer').write_text('saved')
@@ -432,6 +432,15 @@ Path('answer').write_text('saved')
         self.assertEqual(task["interactive"], "1")
         self.assertEqual(task["status"], "idle", task)
         self.assertEqual(self.git("show", task["branch"] + ":answer"), "saved")
+
+    def test_codex_chats_share_no_server(self):
+        # The one that Codex starts by itself lives in the first chat, and the next chat waits for it and fails.
+        script = 'model=() prompt=hi session=$1; source "$0"; printf "%s " "${chat[@]}"'
+        file = Path(__file__).resolve().parents[1]/"scripts/agents/codex"
+        for resume, session, command in (("0", "", "codex --no-daemon hi "), ("1", "", "codex resume --no-daemon --last "),
+                                         ("1", "abc", "codex resume --no-daemon abc ")):
+            self.assertEqual(subprocess.run(["bash", "-c", script, file, session], env={**self.env, "ORC_RESUME": resume},
+                                            capture_output=True, text=True, check=True).stdout, command)
 
     def test_01_network_drop_keeps_job(self):
         self.orc("run", "x", "--agent", "claude")
