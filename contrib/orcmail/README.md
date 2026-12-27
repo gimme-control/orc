@@ -5,7 +5,7 @@ Read and answer your agents like mail, in the terminal. It only runs `orc` comma
     orcmail
 
 Everything is a thread. A thread is a chat, or a job with all your replies to it. There is one
-list, with what needs you on top, and an archive for what is over.
+list by project, with what waits for you first in each, and an archive for what is over.
 
 | Key | |
 | --- | --- |

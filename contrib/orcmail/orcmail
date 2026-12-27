@@ -448,14 +448,12 @@ class App:
     def arrange(self):
         self.link()
         self.paper = None
-        groups = {"Needs you": [], "Open": [], "": []}
-        for j in self.threads:
-            groups["Needs you" if self.needs(j) else "Open" if j["status"] in BUSY or kind(j) == "chat" and j["status"] != "completed" else ""].append(j)
+        def urgent(j):
+            return INBOX.index(self.state(j)) if self.needs(j) else len(INBOX)
         self.list = []
-        for name, jobs in groups.items():
-            if jobs and self.archive == (not name):
-                jobs.sort(key=lambda j: (INBOX.index(self.state(j)) if name == "Needs you" else 0, -self.time(j), -int(j["id"])))
-                self.list += [name]*bool(name) + jobs
+        for project in self.projects:
+            jobs = [j for j in self.threads if j["project"] == project and self.over(j) == self.archive]
+            self.list += [project]*bool(jobs) + sorted(jobs, key=lambda j: (urgent(j), -self.time(j), -int(j["id"])))
         self.order = [self.row(j) for j in self.list if isinstance(j, dict)]
         if not self.touched and self.order:
             self.sel = self.order[0]  # projects answer one by one, so stay on top until a key is pressed
@@ -519,6 +517,10 @@ class App:
     def needs(self, job):
         """It waits for you. An answer does until you reply or put it away."""
         return kind(job) == "job" and (job["status"] in NEEDS or job["status"] not in BUSY and self.told(job))
+
+    def over(self, job):
+        """It belongs in the archive."""
+        return not self.needs(job) and (job["status"] == "completed" if kind(job) == "chat" else job["status"] not in BUSY)
 
     def unread(self, job):
         last = self.chain(job)[-1]
@@ -652,18 +654,17 @@ class App:
         self.top = max(0, min(self.top, here - 1), here - room + 1)
         if self.place == 0 and here < room:
             self.top = 0
-        pw = min(14, max(width(p) for p in self.projects)) if len(self.projects) > 1 else 0
         for y, item in enumerate(lines[self.top:self.top + max(room, 0)], 2):
             if isinstance(item, str):
                 self.put(y, 1, item, self.accent)
             elif item:
-                self.draw_row(y, w, item, pw)
+                self.draw_row(y, w, item)
 
-    def draw_row(self, y, w, j, pw):
+    def draw_row(self, y, w, j):
         status = self.state(j)
         new, chosen = self.unread(j), self.row(j) == self.sel
         right = (f"{j.get('agent', '')[:8]:<8} " if not self.wide else "") + f"{ago(self.time(j)):>4} " if w >= 50 else ""
-        left = f" {'●' if new else ' '} " + (pad(j["project"], pw) + "  " if pw and w >= 60 else "") + f"{j['root']:>3}  "
+        left = f" {'●' if new else ' '} " + f"{j['root']:>3}  "
         middle = pad(self.title(j), w - width(left) - 11 - width(right))
         bold = curses.A_BOLD if new else 0
         if chosen:
@@ -929,7 +930,7 @@ class App:
             elif now - chat["here"] > AWAY:
                 tmux("kill-window", "-t", chat["id"])
         count = self.waiting()
-        mail = f"{count} need{'s'*(count == 1)} you   "*bool(count)
+        mail = f"Mail {count}   "*bool(count)
         if self.windows and mail != self.mail:
             self.mail = mail
             tmux("set", "-g", "@mail", mail)
