@@ -47,7 +47,7 @@ agents=$(PATH=/usr/local/bin:/usr/bin:/bin installed_agents)
 [[ -n $agents ]] || { echo "No agent is installed on the server for all users" >&2; exit 4; }
 worker="$orc worker --project $project --name $(machine_name) --chats --agent $agents --concurrency 2"
 # Jobs can now be queued for this machine. A worker that is busy has already said this.
-ORC_HOME=$state $worker --join || true
+(cd "$clone" && ORC_HOME=$state $worker --join) || true
 
 sudo -n tee "/etc/systemd/system/$unit@.service" >/dev/null <<EOF
 [Unit]

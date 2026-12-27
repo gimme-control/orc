@@ -187,6 +187,18 @@ esac''')
         self.assertFalse((self.laptop/".ssh").exists())
         self.assertEqual(self.git("remote"), "")
 
+    def test_the_server_is_a_machine_before_its_first_job(self):
+        self.ready()
+        offers = lambda: [(w["name"], w["agent"], w["state"]) for w in self.rows("workers")]
+        self.assertEqual(offers(), [("server", "claude,codex", "on-demand")])
+        # An older orc wrote down on the server which folder the project is.
+        state = self.project()/"state"
+        (state/"checkouts").mkdir(exist_ok=True)
+        (state/"checkouts/My-App.json").write_text(json.dumps(dict(repo=str(state/"repos/My-App"))))
+        (self.tmp/"agents").write_text("claude")
+        self.orc("init")
+        self.assertEqual(offers(), [("server", "claude", "on-demand")])
+
     def test_init_twice_is_safe(self):
         self.ready()
         self.orc("run", "keep me")
