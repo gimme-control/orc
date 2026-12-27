@@ -5,7 +5,7 @@ Read and answer your agents like mail, in the terminal. It only runs `orc` comma
     orcmail    # your jobs
     orcchat    # your chats
 
-It is one screen with two lists, and Tab goes from one to the other. You never leave it: you
+It is one screen with three lists, Mail, Chats and Archive, and Tab goes to the next. You never leave it: you
 write at the bottom, the report is beside the list when the window is wide, and a chat you
 open stays open behind the list.
 
@@ -19,15 +19,14 @@ open stays open behind the list.
 | `d` | what it changed, which is what a merge brings |
 | `t` | try it: a terminal in a copy of your project with this merged in |
 | `w` | what it does and did. Scroll up freely, `G` is live again |
-| `m` `e` | merge, or close without merging. `e` also puts away what failed or was answered |
+| `m` `e` | merge, or put in the archive. A job with changes is closed without merging |
 | `a` `s` | take over a job, stop it |
 | `p` `u` | one project after the other or all, check now |
 
 **Jobs.** One line is one piece of work, from the first task to the merge. What you reply, what
 an agent asks and the conflicts it has all stay in that line, and only its state changes:
-`queued`, `working`, `asks you`, `to merge`, `done`. The Inbox has what waits for you. An answer
-that changed nothing is there until you read it, and one with a question until you reply or
-close it. For orc each reply is a job of its own, so `orc log` shows more of them.
+`queued`, `working`, `asks you`, `to merge`, `done`. The Inbox has what waits for you, and
+an answer that changed nothing is there until you reply or press `e`. For orc each reply is a job of its own, so `orc log` shows more of them.
 
 **Trying.** `t` shows what you get before you merge. Run it there, go back with `ctrl-q`, and
 merge or reply. Your project is not touched. The copy has only what git has, so a project may
@@ -39,10 +38,13 @@ says where.
 project, which the arrow keys change. The models are those you used before, and you can type
 any other. Ctrl-g opens your editor for longer text. Esc keeps what you wrote for the next time.
 
-**Chats.** They are listed by project and never go away. The list says which agent is
-`working` and where it is `your turn`, also when it asks whether it may use the folder. A chat is called after what you say first. After ten
-minutes away orcmail lets go of it, but its agent goes on, and `enter` always goes on with
-the conversation.
+**Chats.** They are listed by project. The list says which agent is `working` and where it is
+`your turn`, also when it asks whether it may use the folder. A chat is called after what you
+say first. After ten minutes away orcmail lets go of it, but its agent goes on, and `enter`
+always goes on with the conversation.
+
+**Archive.** What you merged, closed or stopped, and the chats you put there with `e`, which
+stops their agent. Nothing is deleted: `r` on a job or `enter` on a chat brings it back.
 
 **Conflicts.** When a job does not merge, orcmail offers to give the conflict to an agent. Then
 you merge the same line again.
