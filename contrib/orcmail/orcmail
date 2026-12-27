@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
-"""orcmail: read and answer your agents like mail.
+"""orcmail: read and answer your agents like mail. Tab goes to your chats, and called orcchat it starts there.
 
 It only runs orc commands. The one thing it reads by itself is orc's list of your
 project folders, because orc has no command for that.
 """
 import curses
-import fcntl
+import io
 import json
 import os
 from pathlib import Path
-import pty
 import queue
 import re
 import select
 import shlex
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import textwrap
 import threading
 import time
@@ -35,6 +32,7 @@ EVERY = 15  # seconds between refreshes
 NEEDS = {"blocked": 0, "review": 1, "failed": 2, "lost": 3}
 BUSY = {"running", "stopping", "queued"}
 WORDS = {"blocked": "question", "completed": "done"}
+CHAT = {"running": "active", "queued": "waiting", "completed": "closed"}
 
 
 # Text. Everything an agent wrote goes through clean() before it reaches the terminal.
@@ -45,6 +43,12 @@ def clean(text):
         if c == "\n" or c.isprintable():
             out.append(c)
     return "".join(out)
+
+
+def plain(line):
+    """A line of a recording as it looked in the end: no colors, and only the last state of a progress bar."""
+    line = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)", "", line)
+    return clean(line.rstrip("\r\n").rpartition("\r")[2])
 
 
 def width(text):
@@ -104,7 +108,7 @@ def ago(stamp):
 
 def title(job):
     """The first sentence of the task."""
-    line = next((l.strip() for l in clean(job.get("prompt", "")).split("\n") if l.strip()), "(empty)")
+    line = next((l.strip() for l in clean(job.get("prompt", "")).split("\n") if l.strip()), "Chat")
     return line.split(". ")[0]
 
 
@@ -178,10 +182,12 @@ def git(repo, *args):
     return subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
 
 
-KEYS = [("enter", "read"), ("d", "diff"), ("o", "output"), ("r", "reply"), ("m", "merge"), ("e", "close"),
-        ("a", "attach"), ("w", "watch"), ("s", "stop"), ("n", "new"), ("c", "chat"), ("p", "project"), ("q", "quit")]
+KEYS = [("enter", "read a job, open a chat"), ("tab", "jobs or chats"), ("n", "new job"), ("c", "new chat"),
+        ("r", "reply: answers an agent that waits, or goes on from a finished job"), ("d", "what it changed"),
+        ("w", "what it does and did. Scroll up freely, G is live again"), ("m", "merge"),
+        ("e", "close without merging, which also clears a failed job"), ("a", "take over a job and talk to its agent"),
+        ("s", "stop"), ("p", "one project after the other, or all"), ("u", "check now"), ("j k g G", "move"), ("q", "back or quit")]
 
-MENU = [("enter", "open"), ("j k", "move"), ("q", "cancel")]
 OPEN = 10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")
 BACK = ord("q"), 27, curses.KEY_LEFT, ord("h")
 
@@ -197,11 +203,14 @@ class App:
         self.stamp = cache.get("time", 0)
         self.workers = cache.get("workers", {})
         self.menu, self.pick = None, tuple(cache.get("pick", ()))  # the project of the open menu, (agent, machine)
+        self.typing = None  # the first message of a new chat
         self.errors, self.details = {}, {}
         self.online = None  # not known until orc answers
         self.loading, self.last = 0, 0
         self.sel, self.place, self.touched = None, 0, False
         self.top, self.reading, self.scroll = 0, None, 0
+        self.view, self.follow = None, False  # the live output of a job, and whether it stays at the end
+        self.chats, self.help = Path(sys.argv[0]).name == "orcchat", False
         self.fresh = None  # a job we just started, to put the cursor on
         self.message, self.ask, self.busy = "", None, ""
         self.inbox = queue.SimpleQueue()
@@ -220,11 +229,14 @@ class App:
             except Exception as e:
                 result, error = None, f"{type(e).__name__}: {e}"
             self.inbox.put((done, result, error))
-            try:
-                os.write(self.wake_w, b"x")
-            except OSError:
-                pass  # the pipe is full, so a wakeup is already on its way
+            self.wake()
         threading.Thread(target=go, daemon=True).start()
+
+    def wake(self):
+        try:
+            os.write(self.wake_w, b"x")
+        except OSError:
+            pass  # the pipe is full, so a wakeup is already on its way
 
     def refresh(self):
         self.last = time.time()
@@ -249,7 +261,7 @@ class App:
         else:
             before = {j["id"]: j["status"] for j in self.jobs.get(project, [])}
             new = [j for j in result if str(j.get("id", "")).isdigit()]
-            if any(j["status"] in NEEDS and before.get(j["id"], "running") in BUSY for j in new) and self.stamp:
+            if any(j["status"] in NEEDS and j.get("policy") != "chat" and before.get(j["id"], "running") in BUSY for j in new) and self.stamp:
                 curses.beep()
             for j in new:
                 if before.get(j["id"]) != j["status"]:
@@ -280,19 +292,26 @@ class App:
     def filter_project(self):
         choices = [None, *sorted(self.projects)]
         self.project = choices[(choices.index(self.project) + 1) % len(choices)]
-        self.reading, self.place, self.top, self.fresh = None, 0, 0, None
+        self.turn(self.chats)
+
+    def turn(self, chats):
+        """To the list of chats, or of jobs."""
+        self.chats, self.reading, self.sel, self.place, self.top, self.fresh = chats, None, None, 0, 0, None
         self.arrange()
 
     def arrange(self):
         if self.project not in self.projects:
             self.project = None
-        groups = {"Inbox": [], "Working": [], "Done": []}
+        groups = {name: [] for name in (("Chats", "Closed") if self.chats else ("Inbox", "Working", "Done"))}
         for project, jobs in self.jobs.items():
             if self.project and project != self.project:
                 continue
             for j in jobs:
-                j["project"] = project
-                groups["Inbox" if j["status"] in NEEDS else "Working" if j["status"] in BUSY else "Done"].append(j)
+                j["project"], status = project, j["status"]
+                if self.chats and j.get("policy") == "chat":
+                    groups["Closed" if status == "completed" else "Chats"].append(j)
+                elif not self.chats and j.get("policy") != "chat":
+                    groups["Inbox" if status in NEEDS else "Working" if status in BUSY else "Done"].append(j)
         self.list = []
         for name, jobs in groups.items():
             jobs.sort(key=lambda j: (NEEDS.get(j["status"], 9), -int(j.get("created") or 0), -int(j["id"])))
@@ -318,7 +337,7 @@ class App:
         return f"{job.get('run')}:{job['status']}"
 
     def unread(self, job):
-        return job["status"] not in BUSY and self.seen.get("/".join(self.key(job))) != self.mark(job)
+        return not self.chats and job["status"] not in BUSY and self.seen.get("/".join(self.key(job))) != self.mark(job)
 
     def move(self, step):
         if self.order:
@@ -335,13 +354,11 @@ class App:
         if self.sel not in self.details:
             key, repo = self.sel, self.projects[job["project"]]
             self.details[key] = {}
-            at = ("--project", job["project"])
-            def got(name):
-                return lambda result, error: self.details.get(key, {}).__setitem__(name, result if error is None else None)
-            self.background(lambda: rows(repo, "thread", job["id"], *at), got("thread"))
-            self.background(lambda: rows(repo, "runs", job["id"], *at), got("runs"))
+            at = (job["id"], "--project", job["project"])
+            got = lambda result, error: self.details.get(key, {}).update(result or {})
+            self.background(lambda: rows(repo, "show", *at)[0], got)
             if job.get("branch") and job["status"] not in BUSY:
-                self.background(lambda: orc(repo, "diff", job["id"], "--stat", *at).strip().split("\n")[-1].strip(), got("stat"))
+                self.background(lambda: {"stat": orc(repo, "diff", *at, "--stat").strip().split("\n")[-1].strip()}, got)
 
     # Drawing
 
@@ -358,8 +375,15 @@ class App:
         h, w = self.scr.getmaxyx()
         self.foot(h, w)
         room = h - 2 - self.footer
-        if self.menu:
+        if self.help:
+            self.bar(w, "Keys", "")
+            for y, (k, what) in enumerate(KEYS[:max(room, 0)], 2):
+                self.put(y, 3, pad(k, 9), self.accent)
+                self.put(y, 12, what)
+        elif self.menu:
             self.draw_menu(room, w)
+        elif self.view:
+            self.draw_view(room, w)
         elif self.reading and self.job():
             self.draw_job(room, w)
         else:
@@ -373,9 +397,14 @@ class App:
             self.put(0, w - width(right) - 2, right, self.dim)
 
     def draw_list(self, room, w):
-        self.bar(w, "orcmail", self.project or "")
+        self.bar(w, "", self.project or "")
+        waiting = sum(j["status"] in NEEDS and j.get("policy") != "chat" for jobs in self.jobs.values() for j in jobs)
+        mail = f"Mail {waiting}" if waiting else "Mail"
+        self.put(0, 1, mail, self.dim if self.chats else curses.A_BOLD)
+        self.put(0, 4 + len(mail), "Chats", curses.A_BOLD if self.chats else self.dim)
         if not self.order:
-            text = "Checking..." if self.loading else "No jobs yet. Press n to give an agent one."
+            text = ("Checking..." if self.loading else "No chats yet. Press c to start one." if self.chats
+                    else "No jobs yet. Press n to give an agent one.")
             if not self.projects:
                 text = "No projects yet. Run orc init in one."
             self.put(2, 3, text, self.dim)
@@ -401,7 +430,7 @@ class App:
                 self.draw_row(y, w, item, pw)
 
     def draw_row(self, y, w, j, pw):
-        status = WORDS.get(j["status"], j["status"])
+        status = (CHAT if self.chats else WORDS).get(j["status"], j["status"])
         color = {"blocked": self.yellow, "failed": self.red, "lost": self.red, "running": self.green}.get(j["status"], self.dim)
         new, chosen = self.unread(j), self.key(j) == self.sel
         right = f"{j.get('agent', '')[:8]:<8} {ago(j.get('created')):>4} " if w >= 60 else ""
@@ -438,12 +467,32 @@ class App:
         j = self.job()
         self.bar(w, f"{j['project']}  {j['id']}", WORDS.get(j["status"], j["status"]))
         margin = 1 if w < 60 else 3
-        lines = list(self.page(j, min(w - 2*margin, 100)))
-        self.length = len(lines)
-        self.scroll = max(0, min(self.scroll, len(lines) - room))
-        self.room = room
-        for y, (text, attr) in enumerate(lines[self.scroll:self.scroll + max(room, 0)], 2):
+        for y, (text, attr) in self.scrolled(list(self.page(j, min(w - 2*margin, 100))), room):
             self.put(y, margin, text, attr)
+
+    def scrolled(self, lines, room):
+        """The lines on the screen, numbered from the top one."""
+        last = max(0, len(lines) - room)
+        self.scroll = max(0, min(self.scroll, last))
+        self.follow = self.scroll == last
+        return enumerate(lines[self.scroll:self.scroll + max(room, 0)], 2)
+
+    def draw_view(self, room, w):
+        job, view = self.view["job"], self.view
+        live = view["process"].poll() is None
+        if view["width"] != w:
+            view.update(width=w, lines=[], read=0)
+        new, lines = view["said"][view["read"]:], view["lines"]
+        view["read"] += len(new)
+        lines += [text for line in new for text, _ in wrap(line, max(4, w - 2))]
+        if self.follow:
+            self.scroll = len(lines)
+        shown = self.scrolled(lines, room)
+        self.bar(w, f"{job['project']}  {job['id']}  {title(job)}", "ended" if not live else "live" if self.follow else "earlier")
+        if not lines:
+            self.put(2, 1, "Nothing yet..." if live else "It printed nothing.", self.dim)
+        for y, text in shown:
+            self.put(y, 1, text, self.accent if text.startswith("> ") else self.dim if text.startswith("  ") else 0)
 
     def page(self, j, w):
         more = self.details.get(self.key(j), {})
@@ -463,24 +512,42 @@ class App:
             yield name, self.accent
             for line, head in wrap(text, w):
                 yield line, curses.A_BOLD if head else 0
-        if j.get("policy") == "chat" and j["status"] == "running":
-            yield from section("Chat", "a to attach, w to watch, Ctrl-b d to detach. Exit the agent to save work.")
-        elif j["status"] not in BUSY or report(j):
-            yield from section("Report", report(j) or "The agent wrote no report. Press d for its changes, o for its output.")
+        if j["status"] not in BUSY or report(j):
+            yield from section("Report", report(j) or "The agent wrote no report. Press d for its changes, w for its output.")
         if j["status"] in ("failed", "lost", "stopped") and j.get("detail"):
             yield from section("What happened", j["detail"])
         for m in more.get("thread") or []:
-            you, body = m.get("sender") == "human", clean(m.get("body", "")).strip()
+            you, body = m.get("sender", "").startswith("human"), clean(m.get("body", "")).strip()
             if you or body != report(j):
                 yield from section("You" if you else j.get("agent") or "Agent", body)
         rest = clean(j.get("prompt", "")).strip()
         if rest != title(j):
             yield from section("Your task", rest)
 
+    def hints(self):
+        """The keys that matter here. ? lists them all."""
+        job = self.job()
+        if self.menu:
+            return ["enter open", "j k move", "q cancel"]
+        if self.view:
+            return ["j k scroll", "G live", "q back"]
+        if self.chats:
+            return ["enter open", "c new"] + ["d diff", "m merge", "e close"]*bool(job) + ["tab mail", "? keys", "q quit"]
+        if not self.reading or not job:
+            return ["enter read", "n new", "tab chats", "? keys", "q quit"]
+        status = job["status"]
+        return (["w watch", "s stop"] if status in BUSY else ["r answer", "w watch", "s stop"] if status == "blocked" else
+                ["r reply", "d diff", "w output"] + ["m merge"]*(status == "review") + ["e close"]*(status in NEEDS)) + ["? keys", "q back"]
+
     def foot(self, h, w):
         light = "" if self.online is None else "● online" if self.online else "● offline"
         if self.ask:
             lines = [(self.ask[0] + "  y / n", self.yellow | curses.A_BOLD)]
+        elif self.typing is not None:
+            said = "First message, or only enter: " + self.typing.decode(errors="ignore")
+            while width(said) > w - 3:
+                said = said[1:]
+            lines = [(said + "▏", self.yellow)]
         elif self.busy or self.message:
             lines = [(t, self.yellow) for t, _ in wrap(self.busy or self.message, w - 2)][:max(1, h//2)]
         elif self.errors:
@@ -489,11 +556,7 @@ class App:
                           + ("" if ago(self.stamp) == "now" else " ago") + ".", w - 2), self.red)]
         else:
             hints = [""]
-            reading = self.reading and not self.menu
-            for k, v in MENU if self.menu else KEYS:
-                if reading and k in ("enter", "p"):
-                    continue
-                key = f"{k} {'back' if k == 'q' and reading else v}"
+            for key in self.hints():
                 if hints[-1] and width(hints[-1]) + 3 + width(key) > w - width(light) - 4:
                     hints.append("")
                 hints[-1] += "   "*bool(hints[-1]) + key
@@ -532,44 +595,37 @@ class App:
                 input("\nPress Enter to go back ")
         self.outside(run)
 
-    def output(self, job):
-        def work():
-            # On a terminal orc turns a recording into the text that stayed on screen.
-            ours, theirs = pty.openpty()
-            fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 120, 0, 0))
-            p = subprocess.Popen(self.orc_args("output", job), cwd=self.projects[job["project"]], stdin=subprocess.DEVNULL,
-                                 stdout=theirs, stderr=theirs)
-            os.close(theirs)
-            data = bytearray()
-            try:
-                while chunk := os.read(ours, 65536):
-                    data += chunk
-            except OSError:
-                pass  # the other end closed
-            os.close(ours)
-            p.wait()
-            text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)", "", data.decode(errors="replace"))
-            return clean(text) or "No output.\n"
-        def show(text, error):
-            self.busy = ""
-            if error:
-                self.message = error
-            else:
-                self.outside(lambda: subprocess.run(["less", "+G"], input=text.encode(), env=dict(os.environ, LESS="-R")))
-        self.busy = "Getting the output..."
-        self.background(work, show)
-
     def watch(self, job):
-        self.attach(job, "watch")
+        """Everything a job printed, and then what it goes on to print."""
+        self.unwatch()
+        said = []
+        try:
+            p = subprocess.Popen(self.orc_args("watch", job), cwd=self.projects[job["project"]], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except OSError as e:
+            self.message = f"cannot start it: {e}"
+            return
+        self.view, self.scroll, self.follow = dict(job=job, process=p, said=said, width=0), 0, True
+        def read():
+            for line in io.TextIOWrapper(p.stdout, "utf-8", "replace", "\n"):
+                said.append(plain(line))
+                self.wake()
+            p.wait()
+            self.wake()
+        threading.Thread(target=read, daemon=True).start()
 
-    def attach(self, job, action="attach"):
+    def unwatch(self):
+        if self.view:
+            self.view["process"].terminate()
+            self.view, self.scroll = None, 0
+
+    def attach(self, job):
         def run():
             try:
-                result = subprocess.run(self.orc_args(action, job), cwd=self.projects[job["project"]])
-                if result.returncode or job.get("policy") != "chat":
-                    input("\nPress Enter to go back to orcmail ")
+                if subprocess.run(self.orc_args("attach", job), cwd=self.projects[job["project"]]).returncode:
+                    input("\nPress Enter to go back ")
             except KeyboardInterrupt:
-                pass  # Ctrl-C ends the viewer, not orcmail.
+                pass  # Ctrl-C ends what waits there, not orcmail
         self.outside(run)
 
     def act(self, doing, work, after=None):
@@ -588,24 +644,25 @@ class App:
     def merge(self, job):
         repo = self.projects[job["project"]]
         into = git(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "a detached HEAD"
-        self.confirm(f"Merge job {job['id']} into {clean(into)}?", lambda: self.act(
+        self.confirm(f"Merge {self.kind(job)} {job['id']} into {clean(into)}?", lambda: self.act(
             "Merging...", lambda: clean(orc(repo, "merge", job["id"], "--project", job["project"], timeout=300)).strip(), lambda: self.leave(job)))
 
     def close(self, job):
-        question = f"Close job {job['id']} without merging? Its branch stays."
-        if job.get("policy") == "chat" and job["status"] in ("running", "blocked", "queued"):
-            question = f"Interrupt chat {job['id']}? Exit inside the agent instead to save normally."
-        self.confirm(question, lambda: self.act(
+        self.confirm(f"Close {self.kind(job)} {job['id']} without merging? Its branch stays.", lambda: self.act(
             "Closing...", lambda: clean(orc(self.projects[job["project"]], "close", job["id"], "--project", job["project"])).strip(), lambda: self.leave(job)))
 
     def stop(self, job):
-        self.confirm(f"Stop job {job['id']}?", lambda: self.act(
+        self.confirm(f"Stop {self.kind(job)} {job['id']}?", lambda: self.act(
             "Stopping...", lambda: clean(orc(self.projects[job["project"]], "stop", job["id"], "--project", job["project"])).strip()))
+
+    @staticmethod
+    def kind(job):
+        return "chat" if job.get("policy") == "chat" else "job"
 
     def leave(self, job):
         """The job is finished, so the cursor goes to the one that takes its place."""
         self.reading = None
-        if job["status"] in NEEDS:
+        if job["status"] in NEEDS and not self.chats:
             job["status"] = "completed"
             self.sel = None if self.sel == self.key(job) else self.sel
             self.arrange()
@@ -652,17 +709,14 @@ class App:
         args = ["chat" if chat else "run", "--project", project, "--request-id", request]
         for flag, value in (("--agent", agent), ("--machine", machine), ("--model", model)):
             args += [flag, value] if value else []
-        if not chat:
+        if prompt or not chat:
             args += ["--", prompt]
         return rows(repo, *args)[0]["id"]
 
     def reply(self, job):
         repo, project, n = self.projects[job["project"]], job["project"], job["id"]
-        said = [m for m in (self.details.get(self.sel, {}).get("thread") or [])]
+        said = self.details.get(self.sel, {}).get("thread") or []
         quote = report(job) or "(no report)"
-        if job.get("policy") == "chat" and job["status"] == "running":
-            self.attach(job)
-            return
         if job["status"] == "blocked":
             quote = "\n\n".join(clean(m.get("body", "")) for m in said) or quote
         draft = f"{project}/{n}"
@@ -681,10 +735,12 @@ class App:
             self.send(draft, text, "Sending...", work)
 
     def opened(self, project, number, chat=False):
+        if self.chats != chat:
+            self.turn(chat)
         self.fresh = project, number
         if self.project:
             self.project = project
-        self.message = f"Started job {number}."
+        self.message = "" if chat else f"Started job {number}."
         if chat:
             self.attach(dict(id=number, project=project, policy="chat"))
 
@@ -713,25 +769,37 @@ class App:
         elif places and c in OPEN:
             agent, machine, online = places[self.chosen(places)]
             if online:
-                self.chat(self.menu, agent, machine)
+                self.pick, self.typing = (agent, machine), b""
             else:
                 self.message = f"{machine} is offline."
 
-    def chat(self, project, agent, machine):
-        repo, self.menu, self.pick = self.projects[project], None, (agent, machine)
+    def type(self, c):
+        if c in (10, 13, curses.KEY_ENTER):
+            self.chat(self.menu, *self.pick, self.typing.decode(errors="ignore").strip())
+        elif c == 27:
+            self.typing = None
+        elif c in (8, 127, curses.KEY_BACKSPACE):
+            self.typing = self.typing.decode(errors="ignore")[:-1].encode()
+        elif 32 <= c < 256:
+            self.typing += bytes([c])
+
+    def chat(self, project, agent, machine, message):
+        repo, self.menu, self.typing = self.projects[project], None, None
         commit = git(repo, "rev-parse", "HEAD").stdout.strip()  # another commit makes it another request
-        self.send("chat", f"{project} {agent} {machine} {commit}", "Starting...",
-                  lambda request: self.started(repo, project, agent, machine, request, chat=True),
+        self.send("chat", f"{project} {agent} {machine} {commit} {message}", "Starting...",
+                  lambda request: self.started(repo, project, agent, machine, request, message, chat=True),
                   lambda number: self.opened(project, number, chat=True))
 
     def new(self):
         project = self.here()
-        start = f"Project: {project}\nAgent:   claude\nModel:   \nMachine: \n\n"
+        start = f"Project: {project}\nAgent:   \nModel:   \nMachine: \n\n"
+        workers = [w for found in self.workers.values() for w in found]
+        agents, machines = sorted({a for w in workers for a in w["agent"].split(",")}), sorted({w["name"] for w in workers})
         if self.drafts.get("new", {}).get("text", "").startswith("Project:"):
             start = ""
-        text = self.write("new", start, "Write your task above the line.\nAgent: claude, codex or opencode (laptop). Model: optional.\n"
-                          "Machine: oracle, laptop or empty for the usual one. Starts from your last commit.\n"
-                          f"Projects: {', '.join(self.projects)}")
+        text = self.write("new", start, "Write your task above the line. It starts from your last commit.\n"
+                          "Agent, model and machine can stay empty for the usual ones.\n"
+                          f"Agents: {', '.join(agents)}\nMachines: {', '.join(machines)}\nProjects: {', '.join(self.projects)}")
         fields, lines = {}, text.split("\n")
         while lines and (m := re.fullmatch(r"(Project|Agent|Model|Machine):\s*(\S*)\s*", lines[0])):
             fields[m[1]] = m[2]
@@ -763,26 +831,39 @@ class App:
         if c == curses.KEY_RESIZE:
             return True
         self.message, self.touched = "", True
+        if self.help:
+            self.help = False
+            return True
+        if self.typing is not None:
+            self.type(c)
+            return True
         half = max(1, self.scr.getmaxyx()[0]//2)
         steps = {ord("j"): 1, curses.KEY_DOWN: 1, ord("k"): -1, curses.KEY_UP: -1, ord(" "): half, curses.KEY_NPAGE: half, 4: half,
                  curses.KEY_PPAGE: -half, 21: -half, ord("G"): 10**6, curses.KEY_END: 10**6, ord("g"): -10**6, curses.KEY_HOME: -10**6}
         if self.menu:
             self.choose(c, steps.get(c))
         elif c in steps:
-            if self.reading:
+            if self.reading or self.view:
+                self.follow = False
                 self.scroll = max(0, self.scroll + steps[c])
             else:
                 self.fresh = None
                 self.move(steps[c])
+        elif c == ord("?"):
+            self.help = True
         elif c in BACK:
-            if self.reading:
+            if self.view:
+                self.unwatch()
+            elif self.reading:
                 self.reading = None
             elif c == ord("q"):
                 return False
         elif c == ord("u"):
             self.last = 0
-        elif self.busy:
+        elif self.busy or self.view:
             pass  # one thing at a time
+        elif c == 9:
+            self.turn(not self.chats)
         elif c in (ord("n"), ord("c")) and not self.projects:
             self.message = "Run orc init in a project first."
         elif c == ord("n"):
@@ -793,11 +874,13 @@ class App:
         elif c == ord("p") and not self.reading:
             self.filter_project()
         elif self.fresh:  # the cursor is still on another job
-            self.message = f"Job {self.fresh[1]} is not in the list yet. Try again in a moment."
+            self.message = f"{self.fresh[1]} is not in the list yet. Try again in a moment."
         elif job := self.job():
-            if c in OPEN:
+            if self.chats and (c in OPEN or chr(c) in "arw"):
+                self.attach(job)
+            elif c in OPEN:
                 self.read()
-            elif action := {ord("d"): self.diff, ord("o"): self.output, ord("r"): self.reply, ord("m"): self.merge, ord("e"): self.close,
+            elif action := {ord("d"): self.diff, ord("r"): self.reply, ord("m"): self.merge, ord("e"): self.close,
                             ord("a"): self.attach, ord("w"): self.watch, ord("s"): self.stop}.get(c):
                 action(job)
         return True
@@ -831,7 +914,7 @@ class App:
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         print("orcmail: read and answer your agents like mail. Run it without arguments.\n\n"
-              + "\n".join(f"  {k:<6} {v}" for k, v in KEYS) + "\n  u      check now")
+              + "\n".join(f"  {k:<8} {v}" for k, v in KEYS))
         sys.exit(0 if sys.argv[1] in ("-h", "--help") else 2)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("orcmail needs a terminal")

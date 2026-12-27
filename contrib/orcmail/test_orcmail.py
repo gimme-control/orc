@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -27,6 +28,10 @@ class Text(unittest.TestCase):
         for line in orcmail.clean(bad).split("\n"):
             self.assertTrue(all(c.isprintable() for c in line), repr(line))
         self.assertEqual(orcmail.clean("x\ny"), "x\ny")
+
+    def test_a_recording_becomes_the_text_that_stayed(self):
+        for raw, text in (("\x1b[1mbold\x1b[0m\n", "bold"), ("10%\r90%\rdone\r\n", "done"), ("\x1b]0;evil\x07ok", "ok"), ("\n", "")):
+            self.assertEqual(orcmail.plain(raw), text)
 
     def test_wrap_fits_and_loses_nothing(self):
         text = "# Head\n\n- one two three four five six seven\n    indented code stays\n" + "x"*50 + "\n雪雪雪雪雪雪雪雪雪雪雪"
@@ -48,7 +53,7 @@ class Text(unittest.TestCase):
 class Title(unittest.TestCase):
     def test_title_is_the_first_sentence(self):
         for prompt, title in (("\n Fix it. Then test.\nMore", "Fix it"), ("Use v1.2 here", "Use v1.2 here"),
-                              ("Just this.", "Just this."), ("", "(empty)")):
+                              ("Just this.", "Just this."), ("", "Chat")):
             self.assertEqual(orcmail.title(dict(prompt=prompt)), title)
 
 
@@ -107,8 +112,11 @@ class Controls(unittest.TestCase):
         with patch.object(orcmail, "save"), patch.object(orcmail, "rows", return_value=[{"id": "3"}]) as rows, \
                 patch.object(orcmail, "git"):
             app.press(10)
+            for c in "hé?x".encode() + b"\x7f\n":  # letters are not commands here
+                app.press(c)
         args = rows.call_args.args
-        self.assertEqual(args[:4] + args[6:], ("/a", "chat", "--project", "a", "--agent", "claude", "--machine", "oracle"))
+        self.assertEqual(args[:4] + args[6:], ("/a", "chat", "--project", "a", "--agent", "claude", "--machine", "oracle", "--", "hé?"))
+        self.assertTrue(app.chats)
         app.attach.assert_called_once_with(dict(id="3", project="a", policy="chat"))
         self.assertEqual((app.menu, app.fresh), (None, ("a", "3")))
         app.fresh = None
@@ -133,10 +141,36 @@ class Controls(unittest.TestCase):
             with patch.object(orcmail, "save"), patch.object(orcmail, "git", return_value=self.mock(stdout=commit)):
                 self.menu()
                 app.press(10)
+                app.press(10)
                 requests.append(app.drafts["chat"]["request"])
         self.assertEqual(requests[0], requests[1])
         self.assertNotEqual(requests[1], requests[2])  # orc refuses the same request from another commit
         self.assertIn("offline", app.message)
+
+    def test_chats_and_jobs_have_their_own_lists(self):
+        app = self.app
+        app.jobs = {"a": [dict(id=str(n), policy=policy, status=status) for n, (policy, status) in enumerate((
+            ("submitted", "review"), ("chat", "idle"), ("chat", "completed"), ("chat", "running"), ("submitted", "completed")), 1)]}
+        names = lambda: [item if isinstance(item, str) else item["id"] for item in app.list]
+        app.arrange()
+        self.assertEqual(names(), ["Inbox", "1", "Done", "5"])
+        app.press(9)
+        self.assertEqual(names(), ["Chats", "4", "2", "Closed", "3"])
+        self.assertEqual(app.sel, ("a", "4"))
+        app.attach = self.mock()
+        for c in (10, ord("a"), ord("r"), ord("w")):  # there is one thing to do with a chat
+            app.press(c)
+        self.assertEqual([c.args[0]["id"] for c in app.attach.call_args_list], ["4"]*4)
+        app.press(9)
+        self.assertEqual(names(), ["Inbox", "1", "Done", "5"])
+
+    def test_called_orcchat_it_starts_with_the_chats(self):
+        from unittest.mock import patch
+        with patch.object(sys, "argv", ["/home/x/.local/bin/orcchat"]), patch.object(orcmail, "projects", return_value={}):
+            app = orcmail.App()
+        self.addCleanup(os.close, app.wake_r)
+        self.addCleanup(os.close, app.wake_w)
+        self.assertTrue(app.chats)
 
     def test_menu_needs_its_project(self):
         from unittest.mock import patch
@@ -172,7 +206,7 @@ class Controls(unittest.TestCase):
         app.press(ord("e"))
         app.attach.assert_not_called()
         app.close.assert_not_called()
-        self.assertIn("Job 2", app.message)
+        self.assertIn("2 is not in the list", app.message)
         app.jobs["a"].append(dict(id="2", status="running"))
         app.arrange()
         app.press(ord("a"))
@@ -182,12 +216,12 @@ class Controls(unittest.TestCase):
         app.press(ord("e"))
         app.close.assert_called_once()
 
-    def test_watch_interrupt_returns_to_mail(self):
+    def test_interrupt_returns_to_mail(self):
         from unittest.mock import patch
         self.app.outside = lambda run: run()
         with patch.object(subprocess, "run", side_effect=KeyboardInterrupt) as run:
-            self.app.watch(self.app.job())
-        self.assertEqual(run.call_args.args[0][1:], ["watch", "1", "--project", "a"])
+            self.app.attach(self.app.job())
+        self.assertEqual(run.call_args.args[0][1:], ["attach", "1", "--project", "a"])
 
 
 class Screen(unittest.TestCase):
@@ -373,7 +407,7 @@ class Screen(unittest.TestCase):
 
     def test_answer_an_agent_that_waits(self):
         self.sh(ORC, "run", "Ask me")
-        p = subprocess.Popen([ORC, "worker", "--once", "--", "bash", "-c", '"$ORC_BIN" block "Which color?"; "$ORC_BIN" thread > got'],
+        p = subprocess.Popen([ORC, "worker", "--once", "--", "bash", "-c", '"$ORC_BIN" block "Which color?"; "$ORC_BIN" show > got'],
                              env=self.env, cwd=self.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.kill(), p.wait()))
         self.open()
@@ -384,7 +418,7 @@ class Screen(unittest.TestCase):
         self.keys("r")
         self.see("Sent")
         p.wait(20)
-        self.assertIn("-- blue; $(touch pwned) please", json.dumps(self.rows("thread", 1)))
+        self.assertIn("-- blue; $(touch pwned) please", json.dumps(self.rows("show", 1)[0]["thread"]))
         self.assertIn("Which color?", (self.tmp/"template").read_text())
 
     def test_reply_to_a_finished_job_continues_from_its_branch(self):
@@ -431,55 +465,89 @@ class Screen(unittest.TestCase):
         self.keys("n")
         self.see("Started job 2", "Write docs")
         job = self.rows("show", 2)[0]
-        self.assertEqual((job["project"], job["agent"], job["prompt"]), ("demo", "claude", "Write docs\n\nfor everything"))
+        self.assertEqual((job["project"], job["prompt"]), ("demo", "Write docs\n\nfor everything"))
+        self.assertIn("Agents: claude, default", (self.tmp/"template").read_text())
         self.see("Working")  # the cursor is on the new job, so Enter opens that one
         time.sleep(.5)
         self.keys("Enter")
         self.see("demo  2", "for everything")
 
-    def test_diff_and_output_open_and_return(self):
-        self.job("Add it", "echo hello-made > made; echo said-this")
+    def test_diff_opens_and_returns(self):
+        self.job("Add it", "echo hello-made > made")
         self.open()
         self.see("Add it")
         self.keys("d")
         self.see("+hello-made")
         self.keys("q")
         self.see("Inbox")
-        self.keys("o")
-        self.see("said-this")
-        self.keys("q")
-        self.see("Inbox")
-
-    def test_watching_a_finished_job_stays_until_enter(self):
-        self.job("Add it", "echo said-this")
+    def test_the_live_view_scrolls_and_goes_on(self):
+        go = self.tmp/"go"
+        self.sh(ORC, "run", "Count")
+        p = subprocess.Popen([ORC, "worker", "--once", "--", "bash", "-c",
+                              f"seq -f 'line %g.' 200; until [[ -e '{go}' ]]; do sleep .05; done; seq -f 'line %g.' 201 300; echo '> the end'"],
+                             env=self.env, cwd=self.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
         self.open()
-        self.see("Add it")
+        self.see("Count", "● online")
         self.keys("w")
-        self.see("said-this")
-        time.sleep(.5)
-        self.see("said-this", gone=("Done",))
-        self.keys("Enter")
-        self.see("Done", "Add it")
+        self.see("line 200.", "live", "G live")
+        self.keys("k")
+        self.see("line 199.", "earlier", gone=("line 200.",))
+        self.keys("g")
+        self.see("line 1.", gone=("line 199.",))
+        go.touch()
+        p.wait(20)
+        self.see("line 1.", "ended", gone=("line 201.",))  # what comes in does not move it
+        self.keys("G")
+        self.see("line 300.", "the end")
+        self.tmux("resize-window", "-t", "m", "-x", "60", "-y", "20")
+        self.see("line 300.", "the end")
+        self.keys("q")
+        self.see("Mail", "Count", gone=("line 300.",))
+        self.keys("w")  # and later
+        self.see("line 300.", "ended")
 
-    def test_every_key_is_shown_on_a_normal_terminal(self):
-        self.job("Add it")
+    def test_the_foot_shows_what_matters_here(self):
+        self.job("Add it", "echo x > made")
         self.open((80, 24))
-        self.see("enter read", "w watch", "c chat", "p project", "q quit", "● online")
+        self.see("enter read", "n new", "tab chats", "? keys", "q quit", "● online", gone=("m merge",))
         self.keys("Enter")
-        self.see("Report", "c chat", "q back", gone=("p project", "enter read"))
+        self.see("Report", "r reply", "d diff", "w output", "m merge", "e close", "q back", gone=("s stop",))
+        self.keys("?")
+        self.see("take over a job", "check now", gone=("Report",))
+        self.keys("q")
+        self.see("Report", gone=("check now",))
 
     def test_chat_from_the_menu(self):
         p = subprocess.Popen([ORC, "worker", "--name", "laptop", "--chats", "--agent", "claude", "--",
-                              "bash", "-c", "echo CHATTING; read -r"], env=self.env, cwd=self.repo, stderr=subprocess.DEVNULL)
+                              "bash", "-c", 'echo "CHATTING $ORC_PROMPT"; read -r'], env=self.env, cwd=self.repo, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.terminate(), p.wait(20)))
         self.open()
         self.see("No jobs yet", "● online")
         self.keys("c")
         self.see("New chat in demo", "claude", "laptop", "online", "enter open", "q cancel")
         self.keys("Enter")
-        self.see("CHATTING", seconds=20)
+        self.see("First message")
+        self.keys(*"why?", "Enter")
+        self.see("CHATTING why?", seconds=20)
         self.keys("C-b", "d")
-        self.see("Working", "Chat", "running")
+        self.see("Chats", "why?", "active", gone=("Working",))
+        self.keys("Tab")
+        self.see("No jobs yet")
+        self.keys("Tab")
+        self.see("why?", "tab mail")
+        self.keys("Enter")
+        self.see("CHATTING why?")
+        self.keys("Enter")  # its agent ends, and the chat stays
+        self.see("why?", "idle", gone=("active",))
+        self.keys("Enter")
+        self.see("CHATTING", gone=("why?",))
+        self.keys("C-b", "d")
+        self.see("why?", "active")
+        self.keys("e")
+        self.see("Close chat 1")
+        self.keys("y")
+        self.see("Closed", "closed", gone=("active",))
 
     def test_a_chat_without_a_free_worker_says_it_waits(self):
         self.job("Add it")  # its worker is known, and takes no chats
@@ -487,8 +555,8 @@ class Screen(unittest.TestCase):
         self.see("Add it", "● online")
         self.keys("c")
         self.see("New chat in demo", "claude")
-        self.keys("Enter")
-        self.see("Waiting for a worker")
+        self.keys("Enter", "Enter")
+        self.see("Waiting for the agent to start")
 
     def test_menu_without_a_machine(self):
         self.open()

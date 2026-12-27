@@ -2,31 +2,32 @@
 
 Read and answer your agents like mail, in the terminal. It only runs `orc` commands.
 
-    orcmail
+    orcmail    # your jobs
+    orcchat    # your chats
+
+It is one screen with two lists, and Tab goes from one to the other. `?` shows every key.
 
 | Key | |
 | --- | --- |
-| `j` `k`, `enter`, `q` | move, read, back or quit |
+| `j` `k`, `enter`, `q` | move, read a job or open a chat, back or quit |
+| `n` `c` | new job, new chat |
 | `r` | reply. A waiting agent gets your answer, a finished job is continued by a new agent |
-| `d` `o` | what it changed, what it printed |
+| `d` | what it changed |
+| `w` | what it does and did. Scroll up freely, `G` is live again |
 | `m` `e` | merge, or close without merging. `e` also clears a failed job |
-| `a` | attach to a chat or take over a job |
-| `c` | pick an agent and a machine, and start a persistent chat there |
-| `w` | watch live, read-only |
-| `p` | cycle through projects and back to all projects in the list |
-| `n` `s` `u` | new job, stop, check now |
+| `a` `s` | take over a job, stop it |
+| `p` `u` | one project after the other or all, check now |
 
-`c` starts the chat in the project under the cursor. Change the model inside the agent.
-`n` opens your editor. Edit Project, Agent, Model and Machine, and write the task.
-Leave Model blank for the agent's default. Clear the form to cancel.
+`n` opens your editor. Write the task there, and change the project, agent, model or machine
+if you like. Clear it to cancel. `c` asks where, and for a first message, which can be empty.
 
-Chats appear under Working. Detach with Ctrl-b then d. Use the same keys to
-leave a read-only terminal, or Ctrl-C to leave a headless log. Exit the agent
-to save work normally. Pressing `e` on a live chat asks before interrupting it.
+Leave a chat with Ctrl-b then d. It stays in the list until you close it with `e`, and `enter`
+goes on with the conversation.
 
 One Python file, no packages needed. orc does not depend on it. To install it, run this here:
 
     ln -s "$PWD/orcmail" ~/.local/bin/orcmail
+    ln -s "$PWD/orcmail" ~/.local/bin/orcchat
 
 Your unread marks and unsent text are in `~/.local/state/orcmail`.
 
