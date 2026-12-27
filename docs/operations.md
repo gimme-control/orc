@@ -12,12 +12,8 @@ orc init                     # once per project, in its folder
 
 `login` checks that `ssh ubuntu@192.0.2.1` works without a password, builds this version of
 orc there and creates the user `orc-agent` that agents run as. It needs Ubuntu or Debian
-and sudo without a password. It also tells you when Claude or Codex is not signed in there:
-
-```sh
-ssh -t ubuntu@192.0.2.1 sudo -iu orc-agent claude auth login
-ssh -t ubuntu@192.0.2.1 sudo -iu orc-agent codex login --device-auth
-```
+and sudo without a password. When an agent on the server is not signed in, it prints the command
+that does it.
 
 `init` names the project after its folder, or use `orc init NAME`. On the server it makes
 `~/.local/state/orc-projects/NAME` with a git repository, the queue, a worker, daily
@@ -26,79 +22,55 @@ different repositories cannot share a name.
 
 * Upgrade: install the new orc on your computer, then repeat `orc login` with the same server.
 * New server address: `orc login` with the new address moves all your projects to it.
-* `orc init --laptop` also installs a service on this computer, which runs the ones it has of Claude, Codex and OpenCode, up to three jobs at once. Use it with `--machine laptop`. Jobs wait if that computer is off. Run it again after an upgrade.
+* `orc init --here` also installs a service on this computer, which runs the agents it has, up to three jobs at once. Jobs for it wait while the computer is off. Run it again after an upgrade.
 * `orc init --local` ignores the server and runs jobs here.
 * The login is your own SSH access, and orc uses it for everything. Anyone who can run orc as you can use that server as you.
 
+A machine is called what `hostname -s` says. Write another name to `~/.local/state/orc/name`
+before `orc init` to change that. A worker offers the agents that are installed. Set
+`ORC_AGENTS=one,two` to choose them, first the one that jobs get when they name none.
+
 How a job runs on the server:
 
-* Each `run` or `retry` makes systemd start a worker, which exits when nothing is queued. At most two jobs run at once. A timer picks up queued jobs every minute, which covers reboots. A job that was running during a reboot ends as stopped or lost and needs `retry`.
-* `--agent` is `claude` (default) or `codex`.
+* Each `run`, `retry` or opened chat makes systemd start a worker, which exits when nothing is left. At most two jobs run at once, and chats take no slot. A timer picks up queued jobs every minute, which covers reboots. A job that was running during a reboot ends as stopped or lost and needs `retry`.
 * It starts from the commit you are on, or `--base COMMIT`. `run` pushes that commit to the project's repository on the server.
-* The agent runs as `orc-agent` on a private copy of the repo, without access to the Orc database, keys or tokens. Up to the last 60,000 bytes of the final message become the memo. Orc applies its changes as a patch and pushes them to the job's own `orc/*` branch there, never forced. If the push fails, the job says so and keeps the work.
-* Jobs can't use the mailbox commands (`block`, `reply`) there. The log shows what the agent says and runs as it happens.
-* A copy stays `ORACLE_RESUME_HOURS` (default 72) after its last use. Set it with a systemd drop-in for the worker unit. The next job then removes the copy with the same checks as `maintenance.py clean`: its files must equal a commit on the job's branch, and it must hold no other commits, stashes, nested repositories or ignored files that are not caches. Otherwise it stays, whatever its age.
+* The agent runs as `orc-agent` on a private copy of the repository, without access to the orc database, keys or tokens. Up to the last 60,000 bytes of its final message become the report, which is also the commit message. Orc takes over its changes as a patch and pushes them to the job's own `orc/*` branch there, never forced. If the push fails, the job says so and keeps the work.
+* The agent can't use orc there, so no `block` or `reply`.
+* A copy stays 72 hours after its last use, or `ORC_COPY_HOURS`. Set it with a systemd drop-in for the worker unit. The next job then removes the copy with the same checks as `maintenance.py clean`: its files must equal a commit on the job's branch, and it must hold no other commits, stashes, nested repositories or ignored files that are not caches. Otherwise it stays, whatever its age.
 
-## Persistent chats
+On your own computer jobs run unattended too, but as you and with your agent's own settings.
+What an agent would ask is refused.
 
-`orc chat` starts an empty conversation in a dedicated tmux terminal from
-the current project's committed files. Laptop agents run as you. Oracle
-uses the same restricted agent account and private copy as an unattended job.
-
-* Upgrade the CLI and worker scripts together. For Oracle, repeat `orc login USER@SERVER`
-  and `orc init`. For laptop workers, repeat `orc init --laptop` (or `orc init --local`
-  for local-only projects). Existing laptop services pick up the new flags on
-  their next restart. Wait until their jobs finish before restarting them.
-* Use `--agent claude` (default) or `--agent codex`. Laptop workers also support
-  `--agent opencode`. Use `--machine laptop` or `--machine oracle` to choose.
-  Custom workers must opt in with `--chats` and run their interactive program
-  when `ORC_CHAT=1`. Ordinary jobs still use their configured mode.
-* In a terminal, Orc attaches after submission. `orc chat --json` queues only
-  and returns the job ID. If the machine is short of memory, use `orc log` and `orc attach ID`
-  later. Plugins identify chats by `policy=chat`.
-* `orc watch ID` is read-only. Detach with Ctrl-b then d. A chat stays alive between
-  turns and across client disconnects, but ends if its worker or host shuts down.
-  It uses no slot, ignores the job timeout and never auto-merges. Orc does not
-  record chat terminal output. The provider may retain its own history.
-* Oracle attachment uses your existing server login. To return from another
-  computer, configure the same server and project there. For a laptop chat, use
-  the laptop itself or set `ORC_ATTACH=laptop=laptop-shell` on a client
-  with access to the same coordinator. Substitute the worker name and your trusted
-  SSH alias for the account running tmux. This requires inbound SSH on that laptop.
-* Exit the agent normally to save changes to the job branch for review.
-  `orc close ID` cancels a queued chat or interrupts a running chat. After an
-  interrupted Oracle chat, `orc attach ID` can recover edits from the retained
-  copy. It cannot restart the terminated terminal. A retry opens a fresh chat.
-
-## Watch or reopen a job
+## Chats, and opening a job
 
 ```bash
-orc watch 42          # follow it live without touching it
-orc attach 42         # reopen the same conversation, with its files
-orc attach 42 --yes   # do not ask before stopping a running job
+orc chat                    # start one on the server
+orc chat --machine desk     # or on another machine
+orc attach 42               # open it again, or take over a job
+orc close 42                # finish with it
 ```
 
-`watch` follows the log, which lists what the agent says and runs while it works.
-
-Jobs on a laptop run unattended too, as you and with your agent's own settings. What an
-agent would ask is refused. Claude runs in its auto mode, so it can still build and test.
-`attach` there works like on the server and saves to the job's `orc/*` branch in your
-repository. Run it on the computer that ran the job. Claude may then ask whether you
-trust the repository, once.
-
-`attach` on a running server job asks first, stops the unattended run, then opens
-the conversation as `orc-agent` with the job's restrictions. Finished, failed and
-stopped jobs open directly. When you leave, Orc commits the changes to the job's
-`orc/*` branch, pushes it and adds a note to the thread. A dropped connection does
-the same. If saving fails, Orc says why and the files stay where they are.
-
-A job's files stay on the server for 72 hours after they were last used. After that the
-next job removes them, but only if everything is on the job's branch. A stopped
-job's files are not on a branch until you attach, so they stay until then.
+* Ctrl-b then d leaves the agent running. `orc watch ID` only looks.
+* When you leave the agent itself, its changes are saved to the `orc/*` branch and the chat is `idle`. `attach` goes on with the same conversation and the same files.
+* An agent nobody talks to ends after an hour and is saved the same way. A chat takes no slot, has no deadline and never merges by itself. If its machine restarts, open it again.
+* `merge` takes what a chat has saved so far and leaves it open.
+* A chat on the server opens from every computer with that server and project. One on another machine opens there, or from elsewhere with `ORC_ATTACH=desk=SSH_ALIAS`. That needs inbound SSH to the account that runs the worker.
+* Orc does not record what a chat shows. The agent keeps the conversation.
+* `attach` on a running job asks first, stops the unattended run, then opens its conversation with the same files and restrictions. An ended job opens directly. What you change is saved to its branch when you leave. If saving fails, orc says why and the files stay where they are.
+* `orc chat --json` only queues it and returns the ID.
 
 ## Workers of your own
 
-A worker can run any program, not only Claude and Codex. Start one in a project's folder.
+Your agent needs one small file, and then runs everywhere the others do. Name it like its program,
+put it in `~/.config/orc/agents` and run `orc init --here` again. [agents/claude](../scripts/agents/claude)
+explains the variables:
+
+```sh
+job=(my-agent run --session "$session" "${model[@]}")
+chat=(my-agent chat --session "$session" "${model[@]}" ${prompt:+"$prompt"})
+```
+
+A worker can also run any other program. Start one in a project's folder.
 
 ```sh
 orc worker --name gpu --tags gpu,cuda --agent sim -- python3 experiment.py '{prompt}'
@@ -108,40 +80,37 @@ orc run --agent sim --requires gpu "Run five seeds"
 Add `--connect ubuntu@192.0.2.1` to take jobs from the server's queue. The worker's clone
 needs the job's commit.
 
-Workers ask every two seconds for the oldest compatible job matching project, agent (default `default`) and every required tag. `--once` polls once per slot and waits for claimed jobs. A successful worker command can report a failed assignment. Check show or runs. Arguments after `--` go directly to the program. An entire `{prompt}` argument is replaced literally. Use `orc run -- '--json'` for text resembling options. Never use prompt text as program source.
+Workers ask every two seconds for the oldest compatible job matching project, agent and every required tag. A job without an agent goes to the first worker that is free. `--once` polls once per slot and waits for claimed jobs. A successful worker command can report a failed job, see `orc show`. Arguments after `--` go directly to the program. An entire `{prompt}` argument is replaced literally. Use `orc run -- '--json'` for text resembling options. Never use prompt text as program source.
+
+With `--chats` the program also opens sessions for a person. It gets a terminal, `ORC_CHAT=1`, and
+`ORC_RESUME=1` when the session is opened again.
 
 Keep `ORC_HOME`, by default `~/.local/state/orc`, on local Linux storage and outside all repositories.
 
-## Terminals and correspondence
+## Commands inside a job
 
-Only chats have a terminal, see "Persistent chats". Each has its own tmux server and PTY. For remote access add `--host laptop-shell` to the worker and use `ORC_ATTACH=laptop=laptop-shell orc attach 3` with the actual worker name and an owner-configured SSH alias. It needs inbound SSH with PTY access to that worker account. If the laptop can only poll out, use a trusted human client on the laptop with `ORC_ATTACH=local` and coordinator access.
-
-Send appends to the thread. It never injects keystrokes. A harness can poll and use the following commands from its fresh worktree. Orc provides ORC_BIN, ORC_ID, ORC_RUN, ORC_PROJECT and ORC_PROMPT. Keep the run-scoped ORC_MAIL capability private.
+Orc gives a job `ORC_BIN`, `ORC_ID`, `ORC_RUN`, `ORC_PROJECT` and `ORC_PROMPT`. Keep `ORC_MAIL` private, it is the job's own access.
 
 ```sh
-"$ORC_BIN" thread --json
+"$ORC_BIN" show
 "$ORC_BIN" reply "I reproduced the issue"
-"$ORC_BIN" list
-"$ORC_BIN" inbox
+"$ORC_BIN" log
 "$ORC_BIN" show 2
 "$ORC_BIN" reply 2 "Evidence from my run"
-"$ORC_BIN" memo "Conclusion, evidence, rationale, next step and open question"
+"$ORC_BIN" memo "Conclusion, evidence, next step and open question"
 "$ORC_BIN" block "May I change the public interface?"
 ```
 
-Use `assign --private` to disable discovery in both directions. Only humans can delegate or read across projects. Inbox shows one current memo per assignment with blocked questions first, then reviews. Prior questions, answers and authored memos remain in the thread. Retry starts a fresh preview. Without a new memo, completion shows the operational result.
+`orc run --private` hides a job from the others, and them from it. Only humans can hand out jobs or read across projects. A job has one current report. Earlier questions and answers stay in its messages. A retry starts without a report. Without one, `show` has the result of the run.
 
-### Human decisions
+`block` waits until a human replies, so use it before an action that matters, and stop if it fails. A human can also pause a job:
 
 ```sh
 orc block 3 "Hold off on editing the public interface"
-orc send 3 "Here is another constraint"   # keeps it paused
-orc resume 3 "Keep the current interface and proceed"
+orc reply 3 "Keep the current interface and proceed"
 ```
 
-Have the harness invoke block synchronously before a consequential action. The agent-side command waits for a human resume and the harness should check the decision in the thread before proceeding. Stop on command failure. A human can also initiate a pause. The worker checks for decisions on heartbeats at one-second intervals locally and four-second intervals over SSH. A healthy connection normally adds up to one interval plus round-trip time and scheduling delay. The headless supervisor sends SIGSTOP and SIGCONT to the command's process group. For chats a live pane supervisor controls a separate foreground group on the original PTY. This avoids tmux automatically continuing a stopped pane leader. The supervisor polls the local hold every 30 ms. The worker continues to renew the lease while paused. A hold during Git checkout gates command startup after checkout completes. The database records the request first. This is not an instantaneous interlock. External operations, independent process groups and remote services can continue. Restrict irreversible permissions separately.
-
-Only resume a live run. If the process has exited, send guidance and retry after inspection. A stopped terminal can still buffer input. Use the thread for decisions.
+The worker checks for decisions every second locally and every four seconds over SSH, and stops the job's process group until the answer comes. That is not instant, and does not stop other machines or services the job uses. Restrict permissions for irreversible actions separately. If the process has ended, `reply` starts a new job.
 
 ### Transport
 
@@ -155,18 +124,17 @@ Data commands accept `--json` and emit arrays of objects with string values. Emp
 
 ## Results and recovery
 
-* Each attempt creates a unique branch and `$ORC_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `runs ID` and `logs ID --run RUN` for history.
+* Each attempt creates a unique branch and `$ORC_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `show ID` and `watch ID --run RUN` for history.
 * Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. Orc checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. Orc never deploys, and pushes only `orc/*` branches from workers started with `--push`.
-* For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `resolve ID TEXT`. Resolve only updates the coordinator.
-* Stop requests end the supervised process group or dedicated tmux server. When a laptop job of `orc init --laptop` stops or finishes, everything else it started ends too, such as a server left in the background. SIGINT and SIGTERM stop the worker. A crash can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. A lost job whose worker is still alive resumes by itself, see Transport. Otherwise inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry retains the base policy, thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
+* For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `close ID TEXT`.
+* Stop requests end the supervised process group or dedicated tmux server. When a job of an `orc init --here` service stops or finishes, everything else it started ends too, such as a server left in the background. SIGINT and SIGTERM stop the worker. A crash can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. A lost job whose worker is still alive resumes by itself, see Transport. Otherwise inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry retains the base policy, thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
 * Check storage and archive completed work using the maintenance tool.
 
 ## Desktop apps (MCP)
 
-`mcp/server.py` lets Claude, ChatGPT or any other MCP client use Orc over stdio. It is installed as `~/.local/share/orc/mcp/server.py` and needs only Python 3.9+ and offers projects in registered mode plus assign, list, show, logs, inbox, thread, send, resume, stop, workers, status, doctor, events, runs, retry and resolve. There is no shell tool. Log output is cut to its last 3000 characters by default, stripped of control characters and marked as untrusted.
+`mcp/server.py` lets Claude, ChatGPT or any other MCP client use Orc over stdio. It is installed as `~/.local/share/orc/mcp/server.py` and needs only Python 3.9+ and offers run, log, show, watch, reply, stop, workers, status, doctor, retry and close, and with `--registered` projects. There is no shell tool. Output is cut to its last 3000 characters by default, stripped of control characters and marked as untrusted.
 
-
-* Use only mutually trusted jobs. Same-user processes may still reach files outside their checkout. Use separate identities for projects with different trust requirements. The private flag filters mailbox visibility only.
+Use only mutually trusted jobs. Same-user processes may still reach files outside their checkout. Use separate identities for projects with different trust requirements. The private flag filters mailbox visibility only.
 
 ### Generic Orc plugin
 
@@ -241,7 +209,7 @@ stay. Weekly archives are kept in ~/.local/state/orc-archives until an operator 
 them to longer-term storage. Backup and archive timers belong on the coordinator
 only. `orc doctor` shows the age of the last backup.
 
-`orc init --laptop`, or `orc init` without a server, installs one service per
+`orc init --here`, or `orc init` without a server, installs one service per
 project on this computer. The services share nine reservations in ORC_HOME. --gpu-slots controls jobs tagged gpu or cuda. NVIDIA detection occurs
 at installation. Check CUDA dependencies separately. Configure ORC_MIN_FREE_MIB,
 ORC_MIN_DISK_MIB, ORC_MAX_LOAD and ORC_JOB_TIMEOUT per machine. Zero disables a
@@ -254,12 +222,12 @@ for a minute. `orc show` says why, and `orc workers` which agents are held. Othe
 agents go on. Chats still open, and `orc retry` on the failed job runs it at once: if
 it works, the rest follow. The failed job itself always needs that retry.
 
-Laptop jobs have no default deadline. Oracle defaults to two hours, with limits on
-memory, CPU, tasks, temporary storage and individual files. Total checkout
+Jobs on your own computer have no default deadline. The server gives them two hours, with limits
+on memory, CPU, tasks, temporary storage and individual files. Total checkout
 size remains subject to available disk.
 
 Uploaded logs mask Orc run and mailbox credentials. Protect local raw output and
-other credentials printed by applications. Oracle masks sibling job directories
+other credentials printed by applications. The server masks sibling job directories
 during copy, execution, patch generation and cleanup. Only the provider phase
 requests write access to the shared account home. Provider configuration and
 credentials can still persist across runs on that account.

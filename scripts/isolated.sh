@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Run an agent as another user, orc-agent, on a private copy of this worktree. It never sees
+# Orc's files, keys or tokens.
+#   isolated.sh PROGRAM ARGS...
+#   isolated.sh --save            bring its changes back to this worktree, whatever ended it
+#
+# The copy and the agent's conversation stay, so that the session can be opened again.
+# maintenance.py removes a copy ORC_COPY_HOURS (default 72) after its last use, and only when
+# everything in it is saved on a branch.
+set -euo pipefail
+umask 077
+self=$(realpath "${BASH_SOURCE[0]}")
+
+if [[ ${1:-} == --watch ]]; then # PID UNIT
+  # Orc pauses and kills this script's process group, but cannot signal another
+  # user's processes. Pass the same thing on to the agent's systemd units.
+  frozen=
+  while state=$(ps -o stat= -p "$2") && [[ $state != Z* ]]; do
+    if [[ $state == T* && -z $frozen ]]; then
+      sudo -n systemctl freeze "$3-*.service" && frozen=1
+    elif [[ $state != T* && -n $frozen ]]; then
+      sudo -n systemctl thaw "$3-*.service" && frozen=
+    fi
+    sleep 0.5
+  done
+  # Twice, in case a unit was just starting.
+  for _ in 1 2; do
+    [[ -z $frozen ]] || sudo -n systemctl thaw "$3-*.service" || true
+    sudo -n systemctl stop "$3-*.service" || true
+    sleep 1
+  done
+  exit 0
+fi
+
+agent_home=${ORC_AGENT_HOME:-/var/lib/orc-agent}
+out=$(dirname "$PWD")
+label=$(basename "$out")
+[[ $label =~ ^orc-[0-9]+-[0-9]+-[0-9a-f]{20}$ ]] || { echo "This is not a worktree of Orc" >&2; exit 2; }
+copy=$agent_home/jobs/$label
+
+as_agent() { # UNIT DIRECTORY PROGRAM ARGS...
+  local unit=$1 dir=$2 writable=$copy how=(--wait --pipe) terminal=${TERM:-xterm}
+  shift 2
+  # Give every step the same view of jobs, including Git clone and cleanup.
+  # Only the agent itself needs to refresh its shared authentication files.
+  if [[ $unit == *-run ]]; then
+    writable=$agent_home
+    if [[ -t 0 ]]; then
+      [[ $terminal =~ ^[A-Za-z0-9._+-]{1,64}$ ]] || terminal=xterm
+      how=(--pty --setenv=TERM="$terminal" --setenv=LANG=C.UTF-8)
+    fi
+  fi
+  # ORC_UNIT is the worker's own unit. Its end must also end the agent.
+  if [[ -n ${ORC_UNIT:-} ]]; then how+=(-p BindsTo="$ORC_UNIT" -p After="$ORC_UNIT"); fi
+  sudo -n systemd-run --quiet --collect --unit="$unit" "${how[@]}" \
+    --uid=orc-agent --gid=orc-agent --working-directory="$dir" \
+    -p InaccessiblePaths=/var/tmp -p "TemporaryFileSystem=$agent_home/jobs:ro" -p "BindPaths=$copy" \
+    -p "TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=512M,mode=1777" \
+    -p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=yes \
+    -p ReadWritePaths="$writable" -p UMask=0077 \
+    -p CPUQuota=100% -p TasksMax=256 -p LimitFSIZE=512M -p PrivateDevices=yes \
+    -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes \
+    -p IPAddressDeny=169.254.169.254 -p MemoryMax=2G -- "$@"
+}
+
+if [[ ${1:-} == --save ]]; then
+  sudo -n -u orc-agent test -d "$copy/work" || exit 0 # it never started
+  for step in thaw stop; do sudo -n systemctl "$step" "orc-job-$label-*.service" || true; done
+  # This worktree holds what was saved last, so only newer changes are left.
+  saved=$(git rev-parse 'HEAD^{tree}')
+  tree=$(as_agent "orc-save-$label-snap" "$copy/work" bash -c 'rm -f .git/index.lock; git add -A && git write-tree')
+  [[ $tree =~ ^[0-9a-f]{40,64}$ ]] || { echo "invalid snapshot" >&2; exit 1; }
+  as_agent "orc-save-$label-patch" "$copy/work" git diff --binary --no-color --no-ext-diff --no-textconv \
+    --src-prefix=a/ --dst-prefix=b/ "$saved" "$tree" > "$out/patch"
+  [[ ! -s $out/patch ]] || git apply --index --whitespace=nowarn "$out/patch"
+  exit
+fi
+
+unit=orc-job-$label-$$ # another one each time, so that a watcher never stops the next agent
+env -u ORC_MAIL setsid bash "$self" --watch $$ "$unit" </dev/null >/dev/null 2>&1 &
+hours=${ORC_COPY_HOURS:-72}
+[[ $hours =~ ^[0-9]{1,5}$ ]] || { echo "ORC_COPY_HOURS must be whole hours" >&2; exit 2; }
+# Make room first. A copy that cannot be checked stays, and never stops this job.
+python3 "${self%/*}/maintenance.py" --home "$ORC_HOME" clean --copies "$hours" --apply </dev/null | grep '^removed' >&2 || true
+
+branch=$(git symbolic-ref --short HEAD)
+sudo -n -u orc-agent mkdir -p -m 700 -- "$copy"
+git bundle create -q - "refs/heads/$branch" | as_agent "$unit-copy" "$copy" bash -c '
+  set -e
+  cat > .bundle
+  if [[ -d work ]]; then # opened again, with its files as the agent left them
+    git -C work fetch -q ../.bundle "$1"
+  else
+    rm -rf new
+    git clone -q -b "$1" .bundle new
+    git -C new remote remove origin
+    mv new work
+  fi
+  rm .bundle' _ "$branch"
+as_agent "$unit-run" "$copy/work" "$@"

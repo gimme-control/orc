@@ -64,11 +64,8 @@ inline string project_name(const string &s) {
   require(s != "." && s != "..", "invalid name: " + s);
   return name(s);
 }
-// The worker of `orc init --laptop`. Older jobs ran on one for each agent, such as laptop-claude.
-inline bool on_laptop(const string &worker) { return worker == "laptop" || worker.starts_with("laptop-"); }
 inline Row build_info() {
-  return {{"version", ORC_VERSION}, {"revision", ORC_REVISION}, {"protocol", "1"},
-          {"features", "machine,github,drain,events,tail,request_id,status,history_limit,chat"}};
+  return {{"version", ORC_VERSION}, {"revision", ORC_REVISION}, {"protocol", "1"}};
 }
 struct Options {
   Args args, cmd;
@@ -126,8 +123,9 @@ public:
 void worker(Client, Options);
 int pane(Args);
 // Commits everything in a job's checkout, on that job's branch only. A rescue
-// keeps unfinished work, so it skips repository hooks and signing.
-void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue = false);
+// keeps unfinished work, so it skips repository hooks and signing. EMPTY commits even when
+// there is nothing to add.
+void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue = false, bool empty = false);
 bool push_work(const fs::path &tree, const string &branch, const string &commit);
 // The server from `orc login`. See server.cpp.
 string server();
@@ -143,8 +141,6 @@ int diff(const Client &, const Row &task, bool stat);
 string merge(const Client &, const Row &task, const string &title);
 string unmerged(const Row &task);
 Row follow_up(const Client &, const Row &task, const string &text);
-int attach(const Client &, const Row &task, bool yes, bool watch);
-int oracle(Args);
-bool session_open(const string &label);
-bool reopens(const Row &t);
+int attach(const Client &, Row task, bool yes);
+int join(const Client &, const Row &task, bool watch);
 } // namespace orc

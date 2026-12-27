@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as folder:
         "--allow-empty",
     )
     call(orc, "init", "--project", "bench")
-    for command in (["--help"], ["list", "--json"], ["assign", "test"]):
+    for command in (["--help"], ["log", "--json"], ["run", "test"]):
         times = []
         for _ in range(24):
             start = time.perf_counter()
@@ -47,5 +47,5 @@ with tempfile.TemporaryDirectory() as folder:
             call(orc, "worker", "--once", "--concurrency", str(slots), "--", "true")
         duration = time.perf_counter() - start
         print(slots, "slots", round(12 / duration, 2), "jobs/s")
-    tasks = json.loads(call(orc, "list", "--json"))
+    tasks = json.loads(call(orc, "log", "--json"))
     assert len(tasks) == 24 and all(t["status"] == "completed" for t in tasks)

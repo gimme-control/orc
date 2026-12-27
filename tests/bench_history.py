@@ -58,7 +58,7 @@ with TemporaryDirectory() as tmp:
         for name,group in (("idle",results[:-1]),("beat",results[-1:])):
             times = sorted(t for batch,_ in group for t in batch)
             print(name,"median/p95 ms",round(median(times),3),round(times[int(.95*len(times))],3))
-        args = [binary,"--json","list","--project","demo"]
+        args = [binary,"--json","log","--project","demo"]
         if "--limit" in subprocess.check_output([binary,"--help"],text=True):
             args.extend(["--limit","1"])
         times = []

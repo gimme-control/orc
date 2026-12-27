@@ -55,10 +55,9 @@ struct View {
   string note;
   string op, project, coordinator;
   bool prompt = false;   // show --prompt
-  bool more = false;     // list/inbox had more rows than shown
+  bool more = false;     // log had more rows than shown
   bool agent = false;    // running inside a job
   bool home = false;     // `orc` alone
-  bool all = false;      // inbox --all
   int shown = 0;         // rows kept by the default terminal limit
   const Client *client = nullptr;
   Row request;
@@ -70,5 +69,5 @@ void render_intro(std::ostream &, const Style &);
 // Program output for a terminal, one whole line at a time. REST keeps what comes after
 // the last one. A line that was redrawn, such as a progress bar, shows its last state.
 string plain_lines(string &rest, std::string_view bytes);
-void follow_logs(const Client &, const Style &, Row request, bool raw);
+void follow_logs(const Client &, const Style &, Row request);
 } // namespace orc

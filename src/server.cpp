@@ -40,6 +40,7 @@ string server() {
 }
 bool hosted(const Client &c) { return !c.host.empty() && c.host == server(); }
 
+// Where this machine keeps the projects it hosts for others.
 fs::path project_home(const string &project) {
   return fs::path(env("HOME")) / ".local/state/orc-projects" / project_name(project) / "state";
 }
@@ -102,7 +103,9 @@ void fetch_branch(const Client &c, const string &branch) {
     return;
   // Our copy may already have everything, for example with your own commits on top.
   auto theirs = git_ssh({"ls-remote", from, ref});
-  if (!theirs.code && !exec({"git", "rev-parse", "--verify", "--quiet", ref}).code) {
+  const bool here = !exec({"git", "rev-parse", "--verify", "--quiet", ref}).code;
+  require(theirs.code || here || !theirs.out.empty(), "this job changed nothing");
+  if (!theirs.code && here) {
     const auto commit = theirs.out.substr(0, theirs.out.find('\t'));
     if (commit.empty() || !exec({"git", "merge-base", "--is-ancestor", commit, ref}).code)
       return;
@@ -112,7 +115,7 @@ void fetch_branch(const Client &c, const string &branch) {
 
 // The service that runs jobs on this computer.
 bool work_here(const string &project, const string &host) {
-  Args cmd{"bash", script("laptop-service.sh"), git(".", {"rev-parse", "--show-toplevel"}), project};
+  Args cmd{"bash", script("service.sh"), git(".", {"rev-parse", "--show-toplevel"}), project};
   if (!host.empty())
     cmd.push_back(host);
   auto done = exec(cmd);

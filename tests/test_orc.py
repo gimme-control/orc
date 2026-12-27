@@ -1,17 +1,23 @@
 """Black-box acceptance suite. Only disposable repositories and Orc homes."""
 
 import concurrent.futures
+import fcntl
 import json
 import os
+import pty
+import select
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
 
 Orc = str(Path(sys.argv.pop(1)).resolve())
 PY = sys.executable
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 if len(sys.argv) > 1 and sys.argv[1].startswith("--sshd="):
     os.environ["ORC_TEST_SSHD"] = sys.argv.pop(1).split("=", 1)[1]
 
@@ -22,7 +28,7 @@ class OrcTest(unittest.TestCase):
         self.orc(*options)
         self.assertEqual(self.orc(*options)[0]["replayed"], "1")
         self.orc("chat", "--model", "--bad", ok=False)
-        self.orc("chat", "unwanted prompt", ok=False)
+        self.orc("chat", "one", "two", ok=False)
         self.orc("run", "ordinary", "--agent", "codex")
         self.assertEqual(self.claim_job("codex")["id"], "2")
         self.assertEqual(self.show(2)["interactive"], "0")
@@ -31,8 +37,52 @@ class OrcTest(unittest.TestCase):
                         interactive="0", chats="1")[0]
         self.assertEqual((chat["policy"], chat["model"]), ("chat", "gpt-test"))
         self.assertEqual(self.show()["interactive"], "1")
+        # Closing it tells the worker to end the agent. What it still saves does not open it again.
         self.orc("close", 1)
-        self.assertEqual(self.show()["status"], "stopping")
+        self.assertEqual(self.show()["status"], "completed")
+        self.assertEqual(self.rpc("beat", **self.as_worker(chat))[0]["status"], "completed")
+        self.rpc("finish", **self.as_worker(chat), status="review", detail="saved")
+        self.assertEqual((self.show()["status"], self.show()["run_status"]), ("completed", "completed"))
+
+    def db(self, text):
+        import sqlite3
+        with sqlite3.connect(self.home / "orc.sqlite3") as db:
+            db.execute(text)
+
+    def as_worker(self, job, worker="laptop"):
+        return dict(worker=worker, token=job["token"], id=job["id"])
+
+    def test_opening_goes_on_with_the_same_run(self):
+        node = dict(worker="laptop", agent="claude", tags="", slots="1", interactive="0", chats="1")
+        self.orc("chat", "--agent", "claude", "hello")
+        first = self.rpc("claim", **node)[0]
+        self.assertEqual((first["prompt"], first["current"]), ("hello", ""))
+        self.assertIn("error", self.rpc("open", id="1"))
+        self.rpc("finish", **self.as_worker(first), status="review", detail="saved")
+        self.assertEqual((self.show()["status"], self.show()["memo"]), ("idle", ""))
+        self.rpc("open", id="1")
+        self.assertEqual(self.rpc("claim", **dict(node, worker="desk")), [])
+        again = self.rpc("claim", **node)[0]
+        self.assertEqual([again[k] for k in ("run", "session", "branch", "current")],
+                         [first["run"], first["session"], first["branch"], first["run"]])
+        self.assertIn("error", self.rpc("beat", **self.as_worker(first)))
+        self.rpc("finish", **self.as_worker(again), status="stopped", detail="")
+        self.assertEqual((self.show()["status"], len(self.show()["runs"])), ("idle", 1))
+        self.assertIn("error", self.rpc("retry", id="1"))
+        # A job goes back to what it was, also when its worker is silent for a while.
+        self.orc("run", "work", "--agent", "claude")
+        job = self.rpc("claim", **node)[0]
+        self.rpc("finish", **self.as_worker(job), status="failed", detail="exit 1")
+        self.assertIn("error", self.rpc("open", id="99"))
+        self.rpc("open", id="2")
+        self.assertEqual(self.show(2)["policy"], "open")
+        opened = self.rpc("claim", **node)[0]
+        self.assertEqual((opened["interactive"], opened["current"]), ("1", job["run"]))
+        self.db("UPDATE runs SET expires=0 WHERE status='running'")
+        self.assertEqual(self.show(2)["status"], "lost")
+        self.assertEqual(self.rpc("beat", **self.as_worker(opened))[0]["status"], "running")
+        self.rpc("finish", **self.as_worker(opened), status="completed", detail="exit 0")
+        self.assertEqual((self.show(2)["status"], self.show(2)["policy"]), ("failed", "submitted"))
 
     def test_chat_machine_and_queue(self):
         self.rpc("claim", worker="laptop", agent="claude", tags="", slots="1",
@@ -42,7 +92,7 @@ class OrcTest(unittest.TestCase):
                                   interactive="0", chats="1"), [])
         self.assertEqual(self.show()["tags"], "@laptop")
         self.orc("close", 1)
-        self.assertEqual(self.show()["status"], "stopped")
+        self.assertEqual(self.show()["status"], "completed")
         self.orc("run", "test")
         self.orc("close", 2, ok=False)
         self.assertEqual(self.show(2)["status"], "queued")
@@ -64,18 +114,11 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.rpc("claim", **node, jobs="0", chats="1")[0]["id"], "2")
 
     def test_default_agent_is_one_that_is_here(self):
-        for i, (offered, chosen) in enumerate((("codex", "codex"), ("claude", "claude"), ("default", "default")), 1):
-            self.rpc("claim", worker="laptop-" + offered, agent=offered, tags="", slots="1", interactive="0")
-            self.orc("run", "work")
+        for i, (offered, chosen) in enumerate((("codex,claude", "codex"), ("claude", "claude"), ("claude,default", "default")), 1):
+            self.orc("run", "work", "--request-id", chosen)
+            self.rpc("claim", worker="laptop-" + chosen, agent=offered, tags="", slots="9", interactive="0")
             self.assertEqual(self.show(i)["agent"], chosen)
-
-    def test_one_worker_replaces_one_for_each_agent(self):
-        claim = lambda worker, agent: self.rpc("claim", worker=worker, agent=agent, tags="", slots="1", interactive="0")
-        for agent in ("claude", "codex", "opencode"):
-            claim("laptop-" + agent, agent)
-        claim("other-claude", "claude")
-        claim("laptop", "claude,codex")
-        self.assertEqual([w["name"] for w in self.orc("workers")], ["laptop", "laptop-opencode", "other-claude"])
+            self.assertEqual(self.orc("run", "work", "--request-id", chosen)[0]["replayed"], "1")
 
     def test_a_worker_asks_over_one_connection(self):
         """Whatever its number of slots. A job started later runs at once."""
@@ -91,9 +134,9 @@ class OrcTest(unittest.TestCase):
         time.sleep(4.5)
         self.assertEqual((fake / "calls").read_text(), "x\n")
         for _ in range(3):
-            self.orc("assign", "x")
+            self.orc("run", "x")
         start = time.monotonic()
-        self.until(lambda: all(j["status"] == "running" for j in self.orc("list")))
+        self.until(lambda: all(j["status"] == "running" for j in self.orc("log")))
         self.assertLess(time.monotonic() - start, 3)
 
     def test_short_commands_share_a_connection(self):
@@ -109,8 +152,8 @@ class OrcTest(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stderr), (0, b""))
                 return [f"-oControlPath={d}/h/ssh-%C" in call for call in (d / "calls").read_text().splitlines()]
             there = ("--connect", "host", "--project", "demo")
-            self.assertEqual(shared("list", *there), [True])
-            self.assertEqual(shared("list", *there, ORC_HOME=str(d / ("long" * 20))), [False])  # too long for a socket
+            self.assertEqual(shared("log", *there), [True])
+            self.assertEqual(shared("log", *there, ORC_HOME=str(d / ("long" * 20))), [False])  # too long for a socket
             self.assertEqual(shared("worker", *there, "--once", "--", "true"), [False])
 
     def test_projects_can_have_workers_with_the_same_name(self):
@@ -148,8 +191,8 @@ class OrcTest(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(8) as pool:
                 results = list(pool.map(init, workers))
             self.assertEqual(results, [[{"project":"demo"}]]*8)
-            self.orc("assign","test")
-            self.assertEqual(self.orc("events",1)[0]["kind"], "queued")
+            self.orc("run","test")
+            self.assertEqual(self.show(1)["events"][0]["kind"], "queued")
             with sqlite3.connect(self.home/"orc.sqlite3") as db:
                 self.assertEqual(db.execute("pragma user_version").fetchone(),(3,))
                 self.assertEqual(db.execute("pragma integrity_check").fetchone(),("ok",))
@@ -158,61 +201,59 @@ class OrcTest(unittest.TestCase):
         opts = ("--name","desk","--agent","claude,codex")
         self.worker("pass", *opts)
         for i, agent in enumerate(("claude", "codex"),1):
-            self.orc("assign","job","--agent",agent,"--machine","desk")
+            self.orc("run","job","--agent",agent,"--machine","desk")
             self.worker("pass", *opts)
             self.assertEqual(self.show(i)["status"], "completed")
-        self.orc("assign","job","--agent","opencode","--machine","desk",ok=False)
+        self.orc("run","job","--agent","opencode","--machine","desk",ok=False)
 
     def test_context_health_and_idempotent_assignment(self):
-        self.assertEqual(self.orc("context")[0]["coordinator"], "local")
+        self.assertEqual(self.orc("doctor")[0]["coordinator"], "local")
         self.assertEqual(self.orc("doctor")[0]["integrity"], "ok")
         self.assertEqual(self.orc("status")[0]["build_match"], "yes")
-        args = ("assign", "--request-id", "one", "job")
+        args = ("run", "--request-id", "one", "job")
         self.orc(*args)
         self.assertEqual(self.orc(*args)[0]["replayed"], "1")
-        self.orc("assign", "--request-id", "one", "different", ok=False)
-        self.assertEqual(len(self.orc("list")), 1)
+        self.orc("run", "--request-id", "one", "different", ok=False)
+        self.assertEqual(len(self.orc("log")), 1)
         self.worker("print(123)")
-        self.assertEqual([e["kind"] for e in self.orc("events",1)],
+        self.assertEqual([e["kind"] for e in self.show(1)["events"]],
                          ["queued","running","completed"])
         self.assertEqual(self.orc("workers")[0]["free"], "1")
 
     def test_provider_error_and_pinned_route(self):
-        self.orc("assign", "run")
-        self.worker("print('429 Too Many Requests');raise SystemExit(1)")
+        self.orc("run", "run")
+        self.logger("print('429 Too Many Requests');raise SystemExit(1)")
         self.assertIn("rate limit",self.show()["detail"])
-        self.orc("assign","next")
+        self.orc("run","next")
         self.worker("print('not yet')")
         self.assertEqual(self.show(2)["status"], "queued")
         self.assertEqual(self.orc("workers")[0]["state"], "provider backoff")
-        self.orc("assign","other","--agent","other")
+        self.orc("run","other","--agent","other")
         self.worker("print('healthy')", "--agent","default,other")
         self.assertEqual(self.show(3)["status"], "completed")
         import sqlite3
         with sqlite3.connect(self.home/"orc.sqlite3") as con:
-            con.execute("UPDATE runs SET finished=finished-61")
+            con.execute("UPDATE runs SET detail=replace(detail,'held until 2','held until 1')")
         self.worker("print('available')")
         self.assertEqual(self.show(2)["status"], "completed")
         routes = self.home/"routes"
         routes.mkdir()
-        (routes/"demo").write_text("oracle-demo")
-        self.assertEqual(self.orc("context")[0]["coordinator"], "oracle-demo")
-        self.assertEqual(self.orc("--local","context")[0]["coordinator"], "local")
+        (routes/"demo").write_text("far.invalid")
+        self.assertIn("far.invalid", self.run_cmd("sh", "-c", f"'{Orc}' log 2>&1; true"))
+        self.assertEqual(self.orc("--local","doctor")[0]["coordinator"], "local")
 
     def test_a_usage_limit_holds_the_queue_until_it_ends(self):
         end = int(time.time()) + 7200
-        script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
         opts = ("--agent", "claude,codex", "--chats")
         def job(agent, *events):
             self.orc("run", "work", "--agent", agent)
             lines = "\n".join(map(json.dumps, events))
-            self.worker(f"import subprocess;subprocess.run(['python3',{str(script)!r},'../memo','../resume'],"
-                        f"input={lines!r},text=True);raise SystemExit({bool(events)})", *opts)
+            self.logger(f"print({lines!r});raise SystemExit({bool(events)})", *opts)
         limit = dict(type="rate_limit_event", rate_limit_info=dict(status="allowed", resetsAt=1))
         job("claude", limit, dict(limit, rate_limit_info=dict(status="rejected", resetsAt=end)),
             dict(type="result", is_error=True, result="You've hit your session limit · resets 3:45pm"))
-        until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(end))
-        self.assertIn(f"provider usage limit, held until {until}: You've hit your session limit · resets 3:45pm", self.show()["detail"])
+        until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(end + 59))
+        self.assertIn(f"exit 1, held until {until}: You've hit your session limit · resets 3:45pm", self.show()["detail"])
         job("codex", dict(type="turn.failed", error=dict(message="You've hit your usage limit. Try again in 3 days 2 hours.")))
         until = time.strftime("held until %Y-%m-%d %H", time.gmtime(time.time() + 74 * 3600))
         self.assertIn(until, self.show(2)["detail"])
@@ -220,7 +261,7 @@ class OrcTest(unittest.TestCase):
         self.assertEqual((self.show(3)["status"], self.orc("workers")[0]["deferred_agents"]), ("queued", "claude,codex"))
         self.orc("chat")  # to log in or look
         self.worker("pass", *opts)
-        self.assertEqual((self.show(3)["status"], self.show(4)["status"]), ("queued", "completed"))
+        self.assertEqual((self.show(3)["status"], self.show(4)["status"]), ("queued", "idle"))
         self.orc("retry", 1)  # a person says that it works again
         self.worker("pass", *opts)
         self.assertEqual((self.show(1)["status"], self.show(3)["status"]), ("completed", "queued"))
@@ -253,12 +294,12 @@ class OrcTest(unittest.TestCase):
         self.git("merge", "-q", first["branch"])
         for n in (1, 2):
             self.assertEqual(self.orc("reply", n, "again")[0]["from"], "")
-            self.assertEqual(self.orc("list")[0]["base"], self.git("rev-parse", "HEAD"))
+            self.assertEqual(self.orc("log")[0]["base"], self.git("rev-parse", "HEAD"))
         self.assertEqual(self.show(1)["status"], "review")
 
     def test_failed_commit_reports_stderr(self):
         self.git("config", "user.name", "")
-        self.orc("assign", "bad identity")
+        self.orc("run", "bad identity")
         self.worker("open('result','w').write('work')")
         task = self.show()
         self.assertEqual(task["status"], "failed")
@@ -267,19 +308,19 @@ class OrcTest(unittest.TestCase):
 
     def test_job_environment(self):
         self.env.update(AWS_SECRET_ACCESS_KEY="private", GITHUB_TOKEN="private", SSH_AUTH_SOCK="/sock")
-        self.orc("assign", "check env")
+        self.orc("run", "check env")
         self.worker("import os;assert not {'GITHUB_TOKEN','AWS_SECRET_ACCESS_KEY','SSH_AUTH_SOCK'} & os.environ.keys()")
         self.assertEqual(self.show()["status"], "completed")
 
     def test_log_credential_boundary(self):
-        self.orc("assign", "redact")
+        self.orc("run", "redact")
         self.worker("import os;print('x'*131070+os.environ['ORC_MAIL'])")
-        self.assertEqual(self.run_cmd(Orc,"logs","1"), "x"*131070+"*"*50+"\n")
+        self.assertEqual(self.run_cmd(Orc,"watch","1"), "x"*131070+"*"*50+"\n")
 
     def test_machine_limit_and_gpu_reservation(self):
-        self.orc("assign", "first", "--requires", "gpu")
-        self.orc("assign", "second", "--requires", "cuda")
-        self.orc("assign", "cpu")
+        self.orc("run", "first", "--requires", "gpu")
+        self.orc("run", "second", "--requires", "cuda")
+        self.orc("run", "cpu")
         held = "import time,pathlib,os;f=pathlib.Path(os.environ['ORC_HOME'])/'go'\nwhile not f.exists():time.sleep(.02)"
         flags = ("--tags", "gpu,cuda", "--gpu-slots", "1", "--machine-slots", "2")
         one = self.start_worker(held, "--name", "one", *flags)
@@ -287,7 +328,7 @@ class OrcTest(unittest.TestCase):
         two = self.start_worker(held, "--name", "two", *flags)
         self.until(lambda: self.show(3)["status"]=="running")
         self.assertEqual(self.show(2)["status"], "queued")
-        self.orc("assign", "extra")
+        self.orc("run", "extra")
         self.worker("print(1)", "--name", "three", *flags)
         self.assertEqual(self.show(4)["status"], "queued")
         (self.home/"go").touch()
@@ -298,7 +339,7 @@ class OrcTest(unittest.TestCase):
 
     def test_resource_floor(self):
         self.env["ORC_MIN_FREE_MIB"] = "2147483647"
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         self.worker("raise AssertionError()")
         self.assertEqual(self.show()["status"], "queued")
 
@@ -311,10 +352,10 @@ class OrcTest(unittest.TestCase):
             self.assertEqual(self.rpc("claim",**registration),[])
 
     def test_log_budget(self):
-        self.orc("assign","write")
+        self.orc("run","write")
         self.worker("import sys;sys.stdout.write('A'*300000)", "--log-bytes", "4096")
         self.assertEqual(self.show()["status"],"completed")
-        content = self.run_cmd(Orc,"logs","1")
+        content = self.run_cmd(Orc,"watch","1")
         self.assertEqual(content.count("A"),4096)
         self.assertIn("truncated", content)
         self.assertEqual((self.home/"runs"/self.show()["session"]/"output").read_text(),content)
@@ -323,10 +364,10 @@ class OrcTest(unittest.TestCase):
         prompt = "--help\n雪  ' --flag"
         for i, (agent, args) in enumerate([("codex",["--","{prompt}"]),("claude",["--","{prompt}"]),
                                             ("opencode",["mini","--prompt={prompt}"])],1):
-            self.orc("assign","--agent",agent,"--",prompt)
+            self.orc("run","--agent",agent,"--",prompt)
             self.run_cmd(Orc,"worker","--once","--agent",agent,"--",PY,"-c",
                          "import json,sys;print(json.dumps(sys.argv[1:]))",*args)
-            self.assertEqual(json.loads(self.run_cmd(Orc,"logs",str(i))),
+            self.assertEqual(json.loads(self.run_cmd(Orc,"watch",str(i))),
                              [s.replace("{prompt}",prompt) for s in args])
 
     def test_archive_and_prune(self):
@@ -334,7 +375,7 @@ class OrcTest(unittest.TestCase):
         script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")
         self.env["ORC_BIN"] = Orc
         for i in range(2):
-            self.orc("assign","job")
+            self.orc("run","job")
             self.worker("print('done')")
         trees = [self.home/"runs"/self.show(i)["session"]/"work" for i in (1,2)]
         (trees[1]/"unsaved").write_text("keep")
@@ -354,7 +395,7 @@ class OrcTest(unittest.TestCase):
         self.assertTrue(backup.exists())
         self.assertFalse(trees[0].exists())
         self.assertEqual((trees[1]/"unsaved").read_text(), "keep")
-        self.assertEqual(self.run_cmd(Orc,"logs","1"), "")
+        self.assertEqual(self.run_cmd(Orc,"watch","1"), "")
         with sqlite3.connect(backup) as con:
             self.assertEqual(con.execute("select count(*) from logs").fetchone()[0],2)
 
@@ -364,17 +405,16 @@ class OrcTest(unittest.TestCase):
             db.executemany("INSERT INTO tasks(project,prompt,agent,tags,base,status,memo) VALUES('demo','job','default','','',?,'memo')",
                            [(s,) for s in ("completed","review","blocked")]*17)
             db.executemany("INSERT INTO messages(task,sender,body) VALUES(1,'human',?)", [(str(i),) for i in range(51)])
-        self.assertEqual([int(t["id"]) for t in self.orc("list","--limit",25)],list(range(51,26,-1)))
+        self.assertEqual([int(t["id"]) for t in self.orc("log","--limit",25)],list(range(51,26,-1)))
         expected = [i for start in (51,50,49) for i in range(start,0,-3)]
-        self.assertEqual([int(t["id"]) for t in self.orc("inbox")],expected)
-        self.assertEqual([int(t["id"]) for t in self.orc("inbox","--limit",35)],expected[:35])
-        self.assertEqual([int(t["body"]) for t in self.orc("thread",1,"--limit",26)],list(range(25,51)))
-        self.assertEqual(len(self.orc("thread",1)),51)
-        self.orc("list","--limit",0,ok=False)
+        waiting = [t for skip in range(0,36,12) for t in self.rpc("inbox",skip=str(skip))]
+        self.assertEqual([int(t["id"]) for t in waiting],expected[:34])  # the rest is done
+        self.assertEqual(len(self.show(1)["thread"]),51)
+        self.orc("log","--limit",0,ok=False)
 
     def test_migrate_old_hex_logs(self):
         import sqlite3
-        self.orc("assign", "saved")
+        self.orc("run", "saved")
         self.worker("print('result')")
         with sqlite3.connect(self.home/"orc.sqlite3") as db:
             db.executescript("""
@@ -389,13 +429,13 @@ class OrcTest(unittest.TestCase):
                 UPDATE logs SET chunk=lower(hex(chunk));
                 PRAGMA user_version=2;
             """)
-        self.assertEqual(self.run_cmd(Orc,"logs","1").strip(), "result")
-        self.assertEqual(self.run_cmd(Orc,"logs","1","--tail","3").strip(), "lt")
+        self.assertEqual(self.run_cmd(Orc,"watch","1").strip(), "result")
+        self.assertEqual(self.run_cmd(Orc,"watch","1","--tail","3").strip(), "lt")
         self.assertEqual(self.orc("doctor")[0]["schema"], "3")
 
     def test_backup_restore(self):
         script = str(Path(__file__).resolve().parents[1]/"scripts"/"maintenance.py")
-        self.orc("assign", "saved")
+        self.orc("run", "saved")
         self.worker("print('result')")
         archive = self.home.parent / "backup"
         recovered = self.home.parent / "recovered"
@@ -404,10 +444,10 @@ class OrcTest(unittest.TestCase):
         self.run_cmd(PY, script, "--home", recovered, "restore", archive)
         self.env["ORC_HOME"] = str(recovered)
         self.assertEqual(self.show()["prompt"], "saved")
-        self.assertEqual(self.run_cmd(Orc,"logs","1").strip(), "result")
+        self.assertEqual(self.run_cmd(Orc,"watch","1").strip(), "result")
 
     def test_job_deadline(self):
-        self.orc("assign", "timeout")
+        self.orc("run", "timeout")
         self.worker("import time; time.sleep(20)", "--timeout", "1")
         self.assertEqual(self.show()["status"], "failed")
         self.assertIn("timeout", self.show()["detail"])
@@ -416,7 +456,7 @@ class OrcTest(unittest.TestCase):
         hook = self.repo / ".git/hooks/post-checkout"
         hook.write_text("#!/bin/sh\nsleep 30\n")
         hook.chmod(0o700)
-        self.orc("assign", "hang")
+        self.orc("run", "hang")
         start = time.monotonic()
         self.worker("print('unreachable')", "--timeout", "1")
         self.assertLess(time.monotonic()-start, 6)
@@ -429,7 +469,7 @@ class OrcTest(unittest.TestCase):
             '#!/bin/sh\ntouch "$ORC_HOME/checkout"\nwhile test ! -e "$ORC_HOME/go"; do sleep .05; done\n'
         )
         hook.chmod(0o700)
-        self.orc("assign", "hold")
+        self.orc("run", "hold")
         p = self.start_worker("print('started')")
         self.until(lambda: (self.home / "checkout").exists())
         self.orc("block", 1, "hold checkout")
@@ -438,14 +478,14 @@ class OrcTest(unittest.TestCase):
         self.assertFalse(
             (self.home / "runs" / self.show()["session"] / "output").exists()
         )
-        self.orc("resume", 1, "go")
+        self.orc("reply", 1, "go")
         self.assertEqual(p.wait(6), 0)
         self.assertEqual(self.show()["status"], "completed")
 
     def test_wal_snapshot(self):
         import sqlite3
 
-        self.orc("assign", "one")
+        self.orc("run", "one")
         with sqlite3.connect(self.home / "orc.sqlite3") as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE tasks SET prompt='uncommitted'")
@@ -454,7 +494,7 @@ class OrcTest(unittest.TestCase):
 
     def test_inbox_roles(self):
         for _ in range(3):
-            self.orc("assign", "x")
+            self.orc("run", "x")
         j = self.rpc(
             "claim", worker="node", agent="default", slots="1", interactive="0"
         )
@@ -477,9 +517,9 @@ class OrcTest(unittest.TestCase):
         self.worker("open('result','w').write('yes')", "--auto-merge")
         self.assertIn("no check", self.show(2)["detail"])
         self.worker("print(1)")
-        self.assertEqual([r["id"] for r in self.orc("inbox")], ["1", "2", "3"])
+        self.assertEqual([r["id"] for r in self.rpc("inbox")], ["1", "2"])
         self.assertEqual(self.show()["memo"], "human hold")
-        self.orc("resolve", 2, "reviewed")
+        self.orc("close", 2, "reviewed")
         self.assertEqual(self.show(2)["memo"], "reviewed")
         self.orc(
             "worker",
@@ -498,7 +538,7 @@ class OrcTest(unittest.TestCase):
         import sqlite3
 
         for n in (1, 2):
-            self.orc("assign", "edit")
+            self.orc("run", "edit")
             p = self.start_worker(
                 "open('result','w').write('test')",
                 "--auto-merge",
@@ -533,19 +573,19 @@ class OrcTest(unittest.TestCase):
     def test_lost_paused(self):
         import sqlite3
 
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         p = self.start_worker("import os,time;print(os.getpid());time.sleep(40)")
-        self.until(lambda: self.show()["run"] and self.run_cmd(Orc, "logs", "1").strip())
-        pid = int(self.run_cmd(Orc, "logs", "1"))
+        self.until(lambda: self.show()["run"] and self.said())
+        pid = int(self.said())
         self.orc("block", 1, "question")
         self.until(lambda: Path(f"/proc/{pid}/stat").read_text().split()[2] == "T")
         with sqlite3.connect(self.home / "orc.sqlite3") as db:
             db.execute("UPDATE runs SET expires=0")
         # The worker reports back and the question is open again. Nothing ran meanwhile.
-        self.until(lambda: [e["kind"] for e in self.orc("events", 1)][-2:] == ["lost", "blocked"])
+        self.until(lambda: [e["kind"] for e in self.show(1)["events"]][-2:] == ["lost", "blocked"])
         self.assertEqual(self.show()["memo"], "question")
         self.assertEqual(Path(f"/proc/{pid}/stat").read_text().split()[2], "T")
-        self.orc("resume", 1, "go on")
+        self.orc("reply", 1, "go on")
         self.until(lambda: Path(f"/proc/{pid}/stat").read_text().split()[2] != "T")
         self.orc("stop", 1)
         p.wait(6)
@@ -572,7 +612,7 @@ class OrcTest(unittest.TestCase):
     for line in sys.stdin:print("[]",flush=True)
 else:os.execl(os.environ["TEST_BIN"],"orc","serve","--worker","node","--project","demo")
 """)
-        self.orc("assign", "one")
+        self.orc("run", "one")
         p = subprocess.Popen(
             [Orc, "worker", *opts, "--", "true"], cwd=self.repo, env=self.env
         )
@@ -581,7 +621,7 @@ else:os.execl(os.environ["TEST_BIN"],"orc","serve","--worker","node","--project"
         finally:
             p.terminate()
             p.wait(6)
-        self.assertEqual(len(self.orc("runs", 1)), 1)
+        self.assertEqual(len(self.show(1)["runs"]), 1)
         self.assertEqual(len((self.home / "connections").read_text().splitlines()), 3)  # two to ask, one for the job
 
     def test_upload_disconnect(self):
@@ -594,10 +634,10 @@ else:os.execl(os.environ["TEST_BIN"],"orc","serve","--worker","node","--project"
         if first: break
     print(result,end='',flush=True)
 """)
-        self.orc("assign", "one")
+        self.orc("run", "one")
         self.run_cmd(Orc, "worker", "--once", *opts, "--", "echo", "once")
         self.assertEqual((self.home / "sent").read_text().splitlines(), ["0", "0"])
-        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "once\n")
+        self.assertEqual(self.run_cmd(Orc, "watch", "1"), "once\n")
 
     def test_timeout(self):
         opts = self.transport("sys.stdin.readline()\ntime.sleep(60)")
@@ -624,7 +664,7 @@ p.stdin.close()
 p.wait()
 """)
         for _ in range(2):
-            self.orc("assign", "one")
+            self.orc("run", "one")
         self.worker(
             """import os,subprocess,sys
 h=os.environ['ORC_BIN']
@@ -637,7 +677,7 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         )
         for n in ("1", "2"):
             self.assertEqual(self.show(n)["memo"], n)
-            self.assertEqual(self.run_cmd(Orc, "logs", n), n * 524288)
+            self.assertEqual(self.run_cmd(Orc, "watch", n), n * 524288)
         pids = (self.home / "connections").read_text().splitlines()
         self.assertEqual(len(pids), 5)  # one asks for work, and each job has one and its monitor another
         for pid in pids:
@@ -646,7 +686,7 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
     def test_disconnect(self):
         import shlex
 
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         fake = self.home / "ssh"
         # Simulate losing a response after the server committed the claim.
         fake.write_text(
@@ -671,7 +711,7 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         )
         self.assertEqual(self.show()["status"], "running")
         self.worker("exit(0)")
-        self.assertEqual(len(self.orc("runs", 1)), 1)
+        self.assertEqual(len(self.show(1)["runs"]), 1)
         self.orc("retry", 1, ok=False)
 
     def test_missing_base(self):
@@ -694,10 +734,10 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
             self.assertIn("error", json.loads(line))
 
     def test_private(self):
-        self.orc("assign", "shared")
-        self.orc("assign", "hidden", "--private")
+        self.orc("run", "shared")
+        self.orc("run", "hidden", "--private")
         self.orc("init", "--project", "second")
-        self.orc("assign", "other")
+        self.orc("run", "other")
         self.orc("memo", 3, "other memo")
         self.orc("init", "--project", "demo")
         job = self.rpc(
@@ -706,21 +746,19 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         token = job["mail"]
         self.assertEqual(len(self.rpc("list", token=token)), 1)
         for id in ("2", "3"):
-            for op in ("show", "reply", "memo", "thread"):
+            for op in ("show", "reply", "memo"):
                 self.assertIn("error", self.rpc(op, id=id, body="x", token=token))
         self.assertIn("error", self.rpc("list", token=token, project="second"))
-        self.assertIn("error", self.rpc("inbox", token=token, all="1"))
-        self.assertEqual(len(self.orc("inbox", "--all")), 1)
-        self.assertEqual(self.orc("inbox"), [])
+        self.assertIn("error", self.rpc("inbox", token=token))
 
     def test_integration_guards(self):
         (self.repo / "mine").write_text("unrelated")
-        self.orc("assign", "change")
+        self.orc("run", "change")
         self.worker("open('x','w').write('new')", "--auto-merge", "--check", "true")
         self.assertIn("target dirty", self.show()["detail"])
         self.assertEqual(self.git("status", "--short"), "?? mine")
         (self.repo / "mine").unlink()
-        self.orc("assign", "change")
+        self.orc("run", "change")
         self.worker(
             "open('x','w').write('new')",
             "--auto-merge",
@@ -735,11 +773,11 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         self.assertFalse((self.repo / "x").exists())
 
     def test_paging(self):
-        self.orc("assign", "one")
+        self.orc("run", "one")
         for i in range(40):
-            self.orc("send", 1, str(i))
+            self.orc("reply", 1, str(i))
         self.assertEqual(
-            [int(r["body"]) for r in self.orc("thread", 1)], list(range(40))
+            [int(r["body"]) for r in self.show(1)["thread"]], list(range(40))
         )
 
     @unittest.skipUnless(
@@ -752,8 +790,8 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
             self.git("clone", str(self.repo), str(d / "clone"))
             self.git("-C", str(d / "clone"), "config", "orc.project", "demo")
             self.ssh_config(d)
-            self.orc("assign", "gpu", "--requires", "gpu")
-            self.orc("assign", "cpu")
+            self.orc("run", "gpu", "--requires", "gpu")
+            self.orc("run", "cpu")
             self.worker("print(42)")
             self.assertEqual(self.show(2)["status"], "completed")
             self.assertEqual(self.show()["status"], "queued")
@@ -778,7 +816,7 @@ subprocess.check_call([os.environ['ORC_BIN'],'memo','results'])
             self.env["ORC_HOME"] = str(self.home)
             self.assertEqual(self.show()["memo"], "results")
             self.assertEqual(self.show()["status"], "completed")
-            self.assertIn("remote", self.run_cmd(Orc, "logs", "1"))
+            self.assertIn("remote", self.run_cmd(Orc, "watch", "1"))
 
     def start_worker(self, code, *opts):
         p = subprocess.Popen(
@@ -800,22 +838,22 @@ subprocess.check_call([os.environ['ORC_BIN'],'memo','results'])
             if pre():
                 return
             time.sleep(0.05)
-        self.fail(self.orc("list"))
+        self.fail(self.orc("log"))
 
     def test_block_and_shutdown(self):
-        self.orc("assign", "wait", "--private")
+        self.orc("run", "wait", "--private")
         p = self.start_worker("""import subprocess as s,os,time
 orc=os.environ['ORC_BIN']
-assert s.run([orc,'list']).returncode
+assert s.run([orc,'log']).returncode
 s.check_call([orc,'block','proceed?'])
-while b'yes' not in s.check_output([orc,'thread']):time.sleep(.05)
+while b'yes' not in s.check_output([orc,'show']):time.sleep(.05)
 s.check_call([orc,'memo','resumed'])
 time.sleep(60)""")
         self.until(lambda: self.show()["status"] == "blocked")
         self.orc("retry", 1, ok=False)
-        self.orc("send", 1, "yes")
+        self.rpc("send", id="1", body="yes")
         self.assertEqual(self.show()["status"], "blocked")
-        self.orc("resume", 1, "approved")
+        self.orc("reply", 1, "approved")
         self.until(lambda: self.show()["memo"] == "resumed")
         p.terminate()
         self.assertEqual(p.wait(6), 0)
@@ -864,11 +902,11 @@ with open("progress","ab",buffering=0) as f:
                         break
                     before = progress.stat().st_size
                     end = expiry()
-                    self.orc("send", n, "unrelated comment")
+                    self.rpc("send", id=str(n), body="unrelated comment")
                     self.until(lambda expiry=expiry, end=end: expiry() > end)
                     self.assertEqual(self.show(n)["status"], "blocked")
                     self.assertEqual(progress.stat().st_size, before)
-                    self.orc("resume", n, "continue")
+                    self.orc("reply", n, "continue")
                     self.until(
                         lambda progress=progress, before=before: (
                             progress.stat().st_size > before
@@ -877,67 +915,67 @@ with open("progress","ab",buffering=0) as f:
                     self.assertFalse(stopped())
                 self.orc("stop", n)
                 self.assertEqual(worker.wait(8), 0)
-                self.assertEqual(self.show(n)["status"], "stopped")
+                self.assertEqual(self.show(n)["status"], "idle" if opts else "stopped")
                 self.assertFalse(stat.exists())
                 if opts:
                     self.run_cmd("tmux", "-L", label, "has-session", ok=False)
 
     def test_escalation_waits_for_explicit_decision(self):
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         w = self.start_worker("""import os,subprocess
 h=os.environ['ORC_BIN']
 subprocess.check_call([h,'block','ready?'])
 subprocess.check_call([h,'memo','after decision'])
 """)
         self.until(lambda: self.show()["status"] == "blocked")
-        self.orc("send", 1, "one question")
+        self.rpc("send", id="1", body="one question")
         time.sleep(1.4)
         self.assertIsNone(w.poll())
-        self.assertEqual(self.orc("inbox")[0]["memo"], "ready?")
-        self.orc("resume", 1, "continue")
+        self.assertEqual(self.rpc("inbox")[0]["memo"], "ready?")
+        self.orc("reply", 1, "continue")
         self.assertEqual(w.wait(8), 0)
         self.assertEqual(self.show()["memo"], "after decision")
-        self.orc("resume", 1, "duplicate", ok=False)
+        self.assertIn("not blocked", self.rpc("resume", id="1", body="duplicate")["error"])
 
     def test_retry_replaces_stale_memo(self):
-        self.orc("assign", "retry")
+        self.orc("run", "retry")
         self.worker(
             "import os,subprocess;subprocess.check_call([os.environ['ORC_BIN'],'memo','old']);exit(1)"
         )
         self.orc("retry", 1)
-        self.assertEqual(self.orc("inbox"), [])
+        self.assertEqual(self.show()["memo"], "")
         self.worker("print('new')")
-        self.assertIn("exit 0", self.orc("inbox")[0]["memo"])
-        self.assertEqual(self.orc("thread", 1)[0]["body"], "old")
+        self.assertIn("exit 0", self.show()["memo"])
+        self.assertEqual(self.show(1)["thread"][0]["body"], "old")
 
     def test_blocked_retry_preserves_only_history(self):
-        self.orc("assign", "needs a decision")
-        self.orc("assign", "other")
+        self.orc("run", "needs a decision")
+        self.orc("run", "other")
         self.orc("memo", 2, "newer assignment")
         j = self.rpc(
             "claim", worker="x", tags="", agent="default", slots="1", interactive="0"
         )[0]
         self.rpc("block", token=j["mail"], body="continue?")
-        self.assertEqual(self.orc("inbox")[0]["memo"], "continue?")
+        self.assertEqual(self.rpc("inbox")[0]["memo"], "continue?")
         self.assertIn("error", self.rpc("resume", token=j["mail"], body="yes"))
         self.rpc(
             "finish", token=j["token"], worker="x", status="completed", detail="exited"
         )
         self.assertEqual(self.show()["status"], "blocked")
-        self.orc("resume", 1, "late", ok=False)
-        self.orc("send", 1, "try again")
+        self.assertIn("run ended", self.rpc("resume", id="1", body="late")["error"])
+        self.orc("reply", 1, "try again")
         self.orc("retry", 1)
         self.worker("print('done')")
         self.assertEqual(self.show()["status"], "completed")
         self.assertIn("exit 0", self.show()["memo"])
         self.assertEqual(
-            [r["body"] for r in self.orc("thread", 1)], ["continue?", "try again"]
+            [r["body"] for r in self.show(1)["thread"]], ["continue?", "try again"]
         )
 
     def test_reuse_worker_transport(self):
         import shlex
 
-        self.orc("assign", "log")
+        self.orc("run", "log")
         fake = self.home / "ssh"
         fake.write_text(
             '#!/bin/sh\necho start >> "$ORC_HOME/connections"\n'
@@ -955,14 +993,14 @@ subprocess.check_call([h,'memo','after decision'])
             "node",
         )
         self.assertEqual(self.show()["status"], "completed")
-        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "x" * 1048576 + "\n")
+        self.assertEqual(self.run_cmd(Orc, "watch", "1"), "x" * 1048576 + "\n")
         self.assertLessEqual(
             len((self.home / "connections").read_text().splitlines()), 2
         )
 
     def test_overlap(self):
         for _ in range(2):
-            self.orc("assign", "wait")
+            self.orc("run", "wait")
         p = self.start_worker(
             """import os,time,pathlib
 d=pathlib.Path(os.environ["ORC_HOME"])
@@ -976,7 +1014,7 @@ else:raise Exception("no overlap")
             "2",
         )
         self.assertEqual(p.wait(7), 0)
-        self.assertEqual([r["status"] for r in self.orc("list")], ["completed"] * 2)
+        self.assertEqual([r["status"] for r in self.orc("log")], ["completed"] * 2)
 
     def ssh_config(self, d):
         import shlex
@@ -1094,7 +1132,7 @@ raise SystemExit(13)
         self.assertIn("exit 13", self.show()["detail"])
 
     def test_target_moved(self):
-        self.orc("assign", "edit")
+        self.orc("run", "edit")
         (self.repo / "source").write_text("human")
         self.git("add", "source")
         self.git("commit", "-m", "human")
@@ -1104,16 +1142,16 @@ raise SystemExit(13)
         self.assertEqual(self.show()["status"], "review")
         self.assertIn("target moved", self.show()["detail"])
         self.assertEqual((self.repo / "source").read_text(), "human")
-        self.orc("resolve", 1, "kept human version")
+        self.orc("close", 1, "kept human version")
         self.assertEqual(self.show()["status"], "completed")
 
     def test_stop_tree(self):
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         p = self.start_worker("""import subprocess as s,time
 print(s.Popen(['sleep','60']).pid)
 time.sleep(60)""")
-        self.until(lambda: self.show()["run"] and self.run_cmd(Orc, "logs", "1").strip())
-        pid = int(self.run_cmd(Orc, "logs", "1"))
+        self.until(lambda: self.show()["run"] and self.said())
+        pid = int(self.said())
         self.orc("attach", 1, ok=False)
         self.orc("stop", 1)
         self.assertEqual(p.wait(6), 0)
@@ -1170,13 +1208,21 @@ time.sleep(60)""")
     def show(self, n=1):
         return self.orc("show", n)[0]
 
+    def said(self, n=1):
+        """What it printed so far."""
+        return self.run_cmd(Orc, "watch", str(n), "--tail", "1048576")
+
+    def logger(self, code, *opts):
+        """A job whose agent runs under agent-log.py, which knows what a refusal looks like."""
+        return self.run_cmd(Orc, "worker", "--once", *opts, "--", PY, SCRIPTS / "agent-log.py", "..", PY, "-c", code)
+
     def test_project_messages_and_stop(self):
-        self.orc("assign", "work")
-        self.orc("send", 1, "first")
-        self.orc("send", 1, "final")
-        self.assertEqual([m["body"] for m in self.orc("thread", 1)], ["first", "final"])
+        self.orc("run", "work")
+        self.orc("reply", 1, "first")
+        self.orc("reply", 1, "final")
+        self.assertEqual([m["body"] for m in self.show(1)["thread"]], ["first", "final"])
         self.orc("init", "--project", "other")
-        self.assertEqual(self.orc("list"), [])
+        self.assertEqual(self.orc("log"), [])
         self.orc("show", 1, ok=False)
         self.orc("stop", 1, ok=False)
         self.orc("init", "--project", "demo")
@@ -1188,14 +1234,14 @@ time.sleep(60)""")
 
     def test_process(self):
         prompt = 'a "quoted" path & $HOME ; $(exit 1)\nnext'
-        self.orc("assign", prompt, "--requires", "gpu,cuda")
+        self.orc("run", prompt, "--requires", "gpu,cuda")
         self.worker("exit(1)", "--tags", "gpu")
         self.assertEqual(self.show()["status"], "queued")
         self.worker(
             """import sys,subprocess,os
 print(sys.argv[1])
 orc=os.environ['ORC_BIN']
-r=subprocess.run([orc,'assign','illegal'],capture_output=True)
+r=subprocess.run([orc,'run','illegal'],capture_output=True)
 assert r.returncode and b'access denied' in r.stderr
 subprocess.check_call([orc,'memo','draft'])
 subprocess.check_call([orc,'memo','conclusion'])
@@ -1206,26 +1252,26 @@ open('result','w').write('ok')
         )
         self.assertEqual(self.show()["status"], "review")
         self.assertFalse((self.repo / "result").exists())
-        self.assertIn(prompt, self.run_cmd(Orc, "logs", "1"))
-        self.assertEqual([m["memo"] for m in self.orc("inbox")], ["conclusion"])
-        self.assertEqual(len(self.orc("list")), 1)
-        self.assertEqual(len(self.orc("thread", 1)), 2)
+        self.assertIn(prompt, self.run_cmd(Orc, "watch", "1"))
+        self.assertEqual(self.show()["memo"], "conclusion")
+        self.assertEqual(len(self.orc("log")), 1)
+        self.assertEqual(len(self.show(1)["thread"]), 2)
         self.assertIn("orc/", self.git("branch", "--list"))
 
     def test_failed_retry(self):
-        self.orc("assign", "fail")
+        self.orc("run", "fail")
         self.worker("print(123); exit(17)")
         self.assertEqual(self.show()["status"], "failed")
         self.orc("retry", 1)
         self.worker("print('second')")
         self.assertEqual(self.show()["status"], "completed")
-        self.assertEqual(len(self.orc("runs", 1)), 2)
-        self.assertEqual(self.run_cmd(Orc, "logs", "1", "--run", "1"), "123\n")
+        self.assertEqual(len(self.show(1)["runs"]), 2)
+        self.assertEqual(self.run_cmd(Orc, "watch", "1", "--run", "1"), "123\n")
         self.orc("stop", 1, ok=False)
 
     def test_parallel(self):
         for i in range(4):
-            self.orc("assign", str(i))
+            self.orc("run", str(i))
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             list(
                 pool.map(
@@ -1235,14 +1281,14 @@ open('result','w').write('ok')
                     range(4),
                 )
             )
-        self.assertEqual([r["status"] for r in self.orc("list")], ["completed"] * 4)
+        self.assertEqual([r["status"] for r in self.orc("log")], ["completed"] * 4)
         self.assertEqual(
-            len({self.orc("runs", i + 1)[0]["branch"] for i in range(4)}), 4
+            len({self.show(i + 1)["runs"][0]["branch"] for i in range(4)}), 4
         )
 
     def test_merge(self):
         for ok in (False, True):
-            self.orc("assign", "edit")
+            self.orc("run", "edit")
             self.worker(
                 "open('merged','w').write('yes')",
                 "--auto-merge",
@@ -1272,9 +1318,9 @@ open('result','w').write('ok')
         import sqlite3
         from contextlib import closing
 
-        self.orc("assign", "active")
-        self.orc("assign", "disconnected")
-        self.orc("assign", "queued")
+        self.orc("run", "active")
+        self.orc("run", "disconnected")
+        self.orc("run", "queued")
         first, second = self.claim_job(), self.claim_job(worker="second")
         with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
             db.execute("UPDATE runs SET expires=0 WHERE id=?", (second["run"],))
@@ -1295,16 +1341,16 @@ open('result','w').write('ok')
         self.assertEqual(self.rpc("beat", token=first["token"], worker="node")[0]["status"], "running")
 
     def test_mailbox_secret_is_masked_in_shared_messages(self):
-        self.orc("assign", "one")
-        self.orc("assign", "two")
+        self.orc("run", "one")
+        self.orc("run", "two")
         job = self.claim_job()
         token = job["mail"]
         for operation, task in (("memo", "1"), ("reply", "2")):
             self.rpc(operation, id=task, token=token, body=f"{token} printed twice {token}")
-            body = self.orc("thread", task)[0]["body"]
+            body = self.show(task)["thread"][0]["body"]
             self.assertNotIn(token, body)
             self.assertIn("printed twice", body)
-        self.assertNotIn(token, self.orc("inbox")[0]["memo"])
+        self.assertNotIn(token, self.show()["memo"])
 
     def test_invalid_kept_chunk_size_is_rejected_before_delivery(self):
         self.check_invalid_result(unanswered="131073")
@@ -1336,11 +1382,11 @@ open('result','w').write('ok')
         import sqlite3
         from contextlib import closing
 
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         job = self.claim_job()
-        self.orc("send", 1, "earlier note")
+        self.orc("reply", 1, "earlier note")
         self.rpc("block", token=job["mail"], body="Can I proceed?")
-        self.orc("send", 1, "later note")
+        self.rpc("send", id="1", body="later note")
         # Three messages within one second. Neither surrounding note is the question.
         with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
             db.execute("UPDATE messages SET created=(SELECT created FROM events WHERE kind='blocked')")
@@ -1353,7 +1399,7 @@ open('result','w').write('ok')
                 db.execute("UPDATE runs SET expires=0")
 
     def test_failed_block_keeps_history_and_reports_failure(self):
-        self.orc("assign", "wait")
+        self.orc("run", "wait")
         job = self.claim_job()
         self.rpc("block", token=job["mail"], body="May I?")
         done = dict(token=job["token"], worker="node", status="failed", detail="job timeout")
@@ -1361,14 +1407,14 @@ open('result','w').write('ok')
             self.assertEqual(self.rpc("finish", **done)[0]["status"], "failed")
         self.assertEqual(self.show()["status"], "failed")
         self.assertEqual(self.show()["memo"], "job timeout")
-        self.assertEqual(self.orc("thread", 1)[0]["body"], "May I?")
+        self.assertEqual(self.show(1)["thread"][0]["body"], "May I?")
 
     def test_backoff_for_all_agents_in_any_order(self):
         for agent in ("codex", "claude"):
-            self.orc("assign", "run", "--agent", agent)
+            self.orc("run", "run", "--agent", agent)
             job = self.claim_job("codex,claude")
             self.rpc("finish", token=job["token"], worker="node", status="failed",
-                     detail="exit 1: provider rate limit, wait before retry")
+                     detail="exit 1, held until 2999-01-01 00:00 UTC: provider rate limit")
             row = self.orc("workers")[0]
             self.assertEqual(row["free"], "1" if agent == "codex" else "0")
         self.assertEqual(row["state"], "provider backoff")
@@ -1376,7 +1422,7 @@ open('result','w').write('ok')
     def test_project_path_components_rejected(self):
         for project in (".", ".."):
             self.assertIn("error", self.rpc("init", project=project))
-            self.orc("context", "--project", project, ok=False)
+            self.orc("status", "--project", project, ok=False)
         self.orc("init", "", ok=False)
 
     def test_explicit_project_cannot_mix_unrelated_repos(self):
@@ -1386,13 +1432,13 @@ open('result','w').write('ok')
                  "commit", "-q", "--allow-empty", "-m", "different root")
         self.repo = other
         self.orc("init", "second")
-        self.orc("assign", "wrong repo", "--project", "demo", ok=False)
+        self.orc("run", "wrong repo", "--project", "demo", ok=False)
         self.orc("init", "--project", "demo", ok=False)
-        self.assertEqual(self.orc("context")[0]["project"], "second")
-        self.assertEqual(self.orc("list", "--project", "demo"), [])
+        self.assertEqual(self.orc("status")[0]["project"], "second")
+        self.assertEqual(self.orc("log", "--project", "demo"), [])
 
     def review_job(self):
-        self.orc("assign", "review this")
+        self.orc("run", "review this")
         job = self.claim_job()
         self.git("checkout", "-qb", job["branch"])
         (self.repo / "result").write_text("from job")
@@ -1439,7 +1485,7 @@ open('result','w').write('ok')
         self.worker("open('part','w').write('work'); raise SystemExit(1)")
         before = self.show()
         self.assertEqual(before["status"], "failed")
-        self.orc("resolve", 1, "merged", "--project", "demo")
+        self.orc("close", 1, "merged", "--project", "demo")
         after = self.show()
         self.assertEqual((after["status"], after["memo"]), ("stopped", before["memo"]))
         self.assertEqual(self.git("show", after["branch"] + ":part"), "work")
@@ -1464,15 +1510,15 @@ open('result','w').write('ok')
         self.rpc("finish", token=second["token"], worker="node", status="review", detail="ready")
         self.assertIn("error", self.rpc("resolve", id="1", run=first["run"], body="stale"))
         self.assertEqual(self.show()["status"], "review")
-        self.assertEqual(self.orc("thread", 1), [])
-        self.orc("resolve", 1, "accepted")
+        self.assertEqual(self.show(1)["thread"], [])
+        self.orc("close", 1, "accepted")
         self.assertEqual(self.show()["status"], "completed")
 
     def test_gc_preserves_log_offsets_of_reconnectable_run(self):
         import sqlite3
         from contextlib import closing
 
-        self.orc("assign", "still working")
+        self.orc("run", "still working")
         job = self.claim_job()
         auth = dict(worker="node", token=job["token"])
         self.rpc("beat", **auth, chunk="6162", offset="0")
@@ -1484,51 +1530,50 @@ open('result','w').write('ok')
         tool = Path(__file__).resolve().parents[1] / "scripts/maintenance.py"
         self.run_cmd(PY, tool, "gc", "--unresolved-logs", "--archive", self.home.parent / "old")
         self.assertEqual(self.rpc("beat", **auth, chunk="63", offset="2"), [{"status": "running"}])
-        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "abc")
+        self.assertEqual(self.said(), "abc")
 
     def test_show_finds_current_run_after_many_retries(self):
         import sqlite3
         from contextlib import closing
 
-        self.orc("assign", "retry")
+        self.orc("run", "retry")
         with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
             db.executemany("INSERT INTO runs(task,worker,status) VALUES(1,'local','failed')",
                            [()] * 1200)
         job = self.claim_job()
         self.assertEqual(job["run"], "1201")
         self.assertIn("running for", self.run_cmd(Orc, "show", "1"))
-        self.assertEqual(len(self.orc("runs", 1)), 1201)
+        runs = self.show(1)["runs"]
+        self.assertEqual((len(runs), runs[-1]["id"]), (200, "1201"))  # the newest
 
     def test_log_cursor_after_large_rowid(self):
         import sqlite3
         from contextlib import closing
 
-        self.orc("assign", "stream")
+        self.orc("run", "stream")
         job = self.claim_job()
         with closing(sqlite3.connect(self.home / "orc.sqlite3")) as db, db:
             db.executemany("INSERT INTO logs(id,run,chunk,offset) VALUES(?,?,?,?)",
                            [(2**31+i, job["run"], b"x", i) for i in range(33)])
-        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "x"*33)
+        self.assertEqual(self.said(), "x"*33)
 
     def test_agent_log_preserves_valid_memo_after_malformed_events(self):
         script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
-        memo, session = self.home / "memo", self.home / "resume.env"
         events = [
             {"type": "thread.started", "thread_id": "a"*32},
             {"type": "text", "part": {"text": "good\0answer"}},
             {"type": "text", "part": {"text": {"unexpected": "object"}}},
         ]
-        self.run_cmd(PY, script, memo, session, stdin="".join(json.dumps(e)+"\n" for e in events))
-        self.assertEqual(memo.read_bytes(), b"goodanswer")
-        self.assertEqual(session.read_text(), "session=" + "a"*32 + "\n")
+        self.run_cmd(PY, script, self.home, "cat", stdin="".join(json.dumps(e)+"\n" for e in events))
+        self.assertEqual((self.home / "memo").read_bytes(), b"goodanswer")
+        self.assertEqual((self.home / "session").read_text(), "a"*32)
 
     def test_agent_log_raw_tail_is_bounded_utf8(self):
         script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
-        memo = self.home / "memo"
         text = "first\n" + ("\u2603\n" * 18000) + "end"
-        subprocess.run([PY, script, memo, self.home / "resume.env"], input=text.encode(), env=self.env,
+        subprocess.run([PY, script, self.home, "cat"], input=text.encode(), env=self.env,
                        cwd=self.repo, stdout=subprocess.DEVNULL, check=True, timeout=15)
-        self.assertEqual(memo.read_text(encoding="utf8"), text.encode()[-60000:].decode("utf8", "ignore"))
+        self.assertEqual((self.home / "memo").read_text(encoding="utf8"), text.encode()[-60000:].decode("utf8", "ignore"))
 
     def test_merge_never_aborts_an_existing_merge(self):
         self.review_job()
@@ -1565,8 +1610,8 @@ open('result','w').write('ok')
     def test_protocol(self):
         import sqlite3
 
-        self.orc("assign", "one")
-        self.orc("assign", "two")
+        self.orc("run", "one")
+        self.orc("run", "two")
         auth = ("--worker", "node", "--project", "demo")
         claim = {
             "worker": "node",
@@ -1579,10 +1624,9 @@ open('result','w').write('ok')
         self.assertIn("error", self.rpc("claim", *auth, **claim, project="other"))
         self.assertIn("error", self.rpc("assign", *auth, **claim))
         self.assertIn("error", self.rpc("claim", *auth, **dict(claim, tags="@oracle")))
-        self.assertIn("error", self.rpc("inbox", "--project", "demo", all="1"))
         job = self.rpc("claim", *auth, **claim)[0]
         self.assertEqual(self.rpc("claim", *auth, **claim), [])
-        for op in ("assign", "list", "claim", "inbox", "init", "stop", "retry"):
+        for op in ("assign", "chat", "open", "list", "claim", "inbox", "init", "stop", "retry"):
             self.assertIn(
                 "access denied", self.rpc(op, token=job["token"], **claim)["error"]
             )
@@ -1606,7 +1650,7 @@ open('result','w').write('ok')
     def test_log_limits(self):
         import sqlite3
 
-        self.orc("assign", "output")
+        self.orc("run", "output")
         job = self.rpc(
             "claim", worker="one", agent="default", slots="1", interactive="0"
         )[0]
@@ -1627,20 +1671,20 @@ open('result','w').write('ok')
         self.assertEqual(send("02", "2147483649")[0]["status"], "running")
 
     def test_bytes(self):
-        self.orc("assign", "--", "--json")
+        self.orc("run", "--", "--json")
         self.worker(
             "import os,sys; assert sys.argv[1]=='--json'; sys.stdout.buffer.write(b'x'*32767+'雪'.encode()+bytes(range(256))*5000)"
         )
         expected = b"x" * 32767 + "雪".encode() + bytes(range(256)) * 5000
         self.assertEqual(
-            subprocess.check_output([Orc, "logs", "1"], cwd=self.repo, env=self.env),
+            subprocess.check_output([Orc, "watch", "1"], cwd=self.repo, env=self.env),
             expected,
         )
         self.assertEqual(
-            subprocess.check_output([Orc, "logs", "1", "--tail", "131088"],
+            subprocess.check_output([Orc, "watch", "1", "--tail", "131088"],
                                     cwd=self.repo, env=self.env), expected[-131088:])
         self.assertEqual(
-            b"".join(bytes.fromhex(r["chunk"]) for r in self.orc("logs", 1)), expected
+            b"".join(bytes.fromhex(r["chunk"]) for r in self.orc("watch", 1)), expected
         )
 
     def oracle(self, code, slots="2"):
@@ -1661,7 +1705,14 @@ open('result','w').write('ok')
             f"print(p.pid,file=open({str(self.started)!r},'a'))\n"
         )
         launch.chmod(0o700)
+        self.run_cmd(*self.oracle_worker[:-4], "--join")
         self.addCleanup(self.oracle_idle)
+
+    def isolated_worker(self):
+        """The same worker with the real job script, as scripts/project.sh sets it up."""
+        isolated = f"bash '{SCRIPTS}/isolated.sh'"
+        return [*self.oracle_worker[:-4], "--chats", "--save", isolated + " --save", "--",
+                "bash", str(SCRIPTS / "job.sh"), "bash", str(SCRIPTS / "isolated.sh")]
 
     def oracle_idle(self):
         def gone(pid):
@@ -1684,12 +1735,12 @@ open('result','w').write('ok')
             f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(.02)\n"
             "print(os.environ['ORC_AGENT'])"
         )
-        self.assertEqual(self.orc("assign", "one")[0]["status"], "queued")
+        self.assertEqual(self.orc("run", "one")[0]["status"], "queued")
         for n in range(4):
-            self.orc("assign", str(n), "--agent", "codex")
+            self.orc("run", str(n), "--agent", "codex")
 
         def count(status):
-            return [r["status"] for r in self.orc("list")].count(status)
+            return [r["status"] for r in self.orc("log")].count(status)
 
         self.until(lambda: count("running") == 2)
         time.sleep(0.5)
@@ -1697,17 +1748,17 @@ open('result','w').write('ok')
         go.touch()
         self.until(lambda: count("completed") == 5)
         self.oracle_idle()
-        logs = [self.run_cmd(Orc, "logs", str(n)) for n in (1, 2)]
+        logs = [self.run_cmd(Orc, "watch", str(n)) for n in (1, 2)]
         self.assertEqual(logs, ["claude\n", "codex\n"])
         # Nothing is running now, so another job has to start its own worker.
-        self.orc("assign", "later")
+        self.orc("run", "later")
         self.until(lambda: count("completed") == 6)
 
     def test_oracle_queue_survives_a_failed_start(self):
         self.oracle("print(1)")
         launch = self.home / "launch/demo"
         launch.write_text("#!/bin/sh\nexit 1\n")
-        self.orc("assign", "one")
+        self.orc("run", "one")
         self.assertEqual(self.show()["status"], "queued")
         self.assertEqual(self.show()["last_event"], "launcher failed")
         # The timer does this after a reboot.
@@ -1717,21 +1768,21 @@ open('result','w').write('ok')
     def test_oracle_routing(self):
         self.oracle("print(1)")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
-        laptop = ("--name", "laptop", "--agent", "claude", "--tags", "gpu")
-        self.orc("assign", "x", "--machine", "laptop", ok=False)
+        laptop = ("--name", "laptop", "--host", "away", "--agent", "claude", "--tags", "gpu")
+        self.orc("run", "x", "--machine", "laptop", ok=False)
         self.worker("print(1)", *laptop)
-        self.orc("assign", "for oracle")
-        self.orc("assign", "for laptop", "--machine", "laptop")
-        self.orc("assign", "with a tag", "--machine", "laptop", "--requires", "gpu")
-        self.orc("assign", "x", "--machine", "laptop", "--agent", "codex", ok=False)
-        self.orc("assign", "x", "--agent", "opencode", ok=False)
-        self.orc("assign", "x", "--requires", "gpu", ok=False)
+        self.orc("run", "for oracle")
+        self.orc("run", "for laptop", "--machine", "laptop")
+        self.orc("run", "with a tag", "--machine", "laptop", "--requires", "gpu")
+        self.orc("run", "x", "--machine", "laptop", "--agent", "codex", ok=False)
+        self.orc("run", "x", "--agent", "opencode", ok=False)
+        self.orc("run", "x", "--requires", "gpu", ok=False)
         self.run_cmd(*self.oracle_worker)
-        self.assertEqual([r["worker"] for r in self.orc("list")], ["", "", "oracle"])
+        self.assertEqual([r["worker"] for r in self.orc("log")], ["", "", "oracle"])
         self.worker("print(1)", *laptop)
         self.worker("print(1)", *laptop)
         self.assertEqual(
-            [r["worker"] for r in self.orc("list")],
+            [r["worker"] for r in self.orc("log")],
             ["laptop", "laptop", "oracle"],
         )
 
@@ -1739,12 +1790,12 @@ open('result','w').write('ok')
         self.oracle("print('pinned')")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
         old = self.git("rev-parse", "HEAD")
-        self.orc("assign", "old", "--base", "HEAD")
+        self.orc("run", "old", "--base", "HEAD")
         self.git("commit","--allow-empty","-qm","newer")
         self.git("push","-q","origin","main")
         self.run_cmd(*self.oracle_worker)
         self.assertEqual(self.show()["base"], old)
-        self.assertEqual(self.orc("runs",1)[0]["actual_base"], old)
+        self.assertEqual(self.show(1)["runs"][0]["actual_base"], old)
 
     def test_oracle_uses_your_commit_and_pushes_only_its_branch(self):
         self.oracle("open('result','w').write('done')")
@@ -1757,7 +1808,7 @@ open('result','w').write('ok')
         self.git("-C", str(other), "push", "-q", "origin", "main")
         newest = self.git("-C", str(other), "rev-parse", "HEAD")
         mine = self.git("rev-parse", "HEAD")
-        self.orc("assign", "edit")
+        self.orc("run", "edit")
         self.run_cmd(*self.oracle_worker)
         job = self.show()
         self.assertEqual((job["status"], job["base"]), ("review", mine))
@@ -1773,7 +1824,7 @@ open('result','w').write('ok')
         hook = origin / "hooks/pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o700)
-        self.orc("assign", "edit")
+        self.orc("run", "edit")
         self.run_cmd(*self.oracle_worker)
         self.assertEqual(self.show(2)["status"], "review")
         self.assertIn("push failed", self.show(2)["detail"])
@@ -1781,7 +1832,7 @@ open('result','w').write('ok')
     def test_oracle_pushes_unfinished_work(self):
         self.oracle("open('result','w').write('part');raise SystemExit(1)")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
-        self.orc("assign", "edit")
+        self.orc("run", "edit")
         self.run_cmd(*self.oracle_worker)
         job = self.show()
         self.assertEqual(job["status"], "failed")
@@ -1820,24 +1871,23 @@ open('result','w').write('ok')
             (tools / name).chmod(0o700)
         self.env.update(
             PATH=f"{tools}:{self.env['PATH']}",
-            ORACLE_AGENT_HOME=str(jobs.parent),
-            ORACLE_UNIT="test.service",
+            ORC_AGENT_HOME=str(jobs.parent),
+            ORC_UNIT="test.service",
         )
         self.oracle("")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
-        script = Path(__file__).resolve().parent.parent / "scripts/oracle-job.sh"
-        worker = [*self.oracle_worker[:-3], "bash", str(script)]
+        worker = self.isolated_worker()
         start = 'say "hi" $(id)\n'
-        self.orc("assign", start + "read")
-        self.orc("assign", start + "edit", "--agent", "codex")
-        self.orc("assign", start + "edit then fail")
+        self.orc("run", start + "read")
+        self.orc("run", start + "edit", "--agent", "codex")
+        self.orc("run", start + "edit then fail")
         self.run_cmd(*worker)
         rows = [self.show(n) for n in (1, 2, 3)]
         self.assertEqual(
             [r["status"] for r in rows], ["completed", "review", "failed"]
         )
         self.assertEqual({r["memo"] for r in rows}, {"memo: it's $HOME"})
-        self.assertIn("working", self.run_cmd(Orc, "logs", "1"))
+        self.assertIn("working", self.run_cmd(Orc, "watch", "1"))
         self.git("fetch", "-q", "origin", rows[1]["branch"])
         new = subprocess.check_output(
             ["git", "show", "FETCH_HEAD:new"], cwd=self.repo, env=self.env
@@ -1845,7 +1895,7 @@ open('result','w').write('ok')
         self.assertEqual(new, bytes(range(256)))
         kept = self.home / "runs" / rows[2]["session"] / "work/new"
         self.assertEqual(kept.stat().st_size, 256)
-        # The copies stay for orc attach. test_oracle_cleanup covers their removal.
+        # The copies stay for orc attach. test_cleanup_of_copies covers their removal.
         self.assertEqual({p.name for p in jobs.iterdir()}, {r["session"] for r in rows})
 
     def fake_oracle(self):
@@ -1901,18 +1951,22 @@ for f in pathlib.Path({str(self.units)!r}).iterdir():
 """,
             "claude": f"""
 assert not [k for k in os.environ if k.startswith('ORC_')]
-if '--resume' in a:
-    assert os.isatty(0) and pathlib.Path('../session').read_text()==a[a.index('--resume')+1]
-    print('RESUMED',flush=True)
+sid=a[a.index('--session-id' if '--session-id' in a else '--resume')+1]
+saved=pathlib.Path(os.environ['HOME'],'.claude/projects/x',sid+'.jsonl')
+if '-p' not in a:
+    assert os.isatty(0) and saved.exists()==('--resume' in a)
+    saved.parent.mkdir(parents=True,exist_ok=True)
+    saved.touch()
+    print('RESUMED' if '--resume' in a else 'STARTED',a[-1] if a[-1]!=sid else '',flush=True)
     for line in sys.stdin:
         word=line.strip()
         if word=='exit': sys.exit()
         open(word,'w').write('by hand\\n')
         print('WROTE '+word,flush=True)
     sys.exit()
-sid=a[a.index('--session-id')+1]
 assert a[a.index('--output-format')+1]=='stream-json' and '--verbose' in a
-pathlib.Path('../session').write_text(sid)
+saved.parent.mkdir(parents=True,exist_ok=True)
+saved.touch()
 prompt=sys.stdin.read()
 def emit(**e): print(json.dumps(e),flush=True)
 emit(type='system',subtype='init',session_id=sid)
@@ -1937,37 +1991,39 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
         for name, text in scripts.items():
             (tools / name).write_text(f"#!{PY}\nimport json,os,pathlib,signal,subprocess,sys,time\na=sys.argv[1:]\n{text}")
             (tools / name).chmod(0o700)
-        self.env.update(PATH=f"{tools}:{self.env['PATH']}", ORACLE_AGENT_HOME=str(self.agent))
-        (self.home / "server").write_text("my-login\n")
+        self.env.update(PATH=f"{tools}:{self.env['PATH']}", ORC_AGENT_HOME=str(self.agent), HOME=str(login))
+        self.env.pop("TMUX", None)
+        self.addCleanup(self.end_sessions)
         self.oracle("")
         (self.home / "launch/demo").write_text("#!/bin/sh\n")
-        script = Path(__file__).resolve().parent.parent / "scripts/oracle-job.sh"
-        self.job_worker = [*self.oracle_worker[:-3], "bash", str(script)]
+        self.job_worker = self.isolated_worker()
 
     def job_copy(self, n=1):
         return self.agent / "jobs" / self.show(n)["session"]
 
     def start_job(self, prompt="wait for go"):
-        self.orc("assign", prompt)
+        self.orc("run", prompt)
         worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
         self.addCleanup(lambda: worker.poll() is None and worker.kill())
         self.until(lambda: self.show()["session"] and (self.job_copy() / "work/edited").exists())
         return worker
 
-    def on_terminal(self, *args, say=(), hangup=False):
-        """Run orc on a new terminal. SAY has pairs of what to wait for and what to type."""
-        import pty
-        import select
-
+    def on_terminal(self, *args, say=(), hangup=""):
+        """Run orc on a new terminal. SAY has pairs of what to wait for and what to type. The
+        connection drops when HANGUP appears."""
         pid, fd = pty.fork()
         if not pid:
             os.chdir(self.repo)
-            os.execve(Orc, [Orc, *map(str, args)], dict(self.env, TERM="xterm"))
+            os.execve(Orc, [Orc, *map(str, args)], dict(self.env, TERM="xterm", COLUMNS="200"))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
         out, say, deadline = "", list(say), time.time() + 40
         while time.time() < deadline:
             if say and say[0][0] in out:
-                os.write(fd, say.pop(0)[1].encode() + b"\n")
-            if hangup and not say and "WROTE" in out:
+                text = say.pop(0)[1]
+                for part in text if text[0] == "\x02" else [text + "\n"]:
+                    os.write(fd, part.encode())
+                    time.sleep(0.1)  # tmux takes keys without a pause for a paste
+            if hangup and not say and hangup in out:
                 break
             if select.select([fd], [], [], 0.05)[0]:
                 try:
@@ -1988,59 +2044,30 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
         return self.run_cmd("env", "ORC_BIN=" + Orc, PY, str(script), "--home", str(self.home), "clean",
                             "--copies", str(hours), "--apply")
 
-    def test_oracle_log_and_reopen(self):
-        self.fake_oracle()
-        self.orc("assign", "edit")
-        self.orc("assign", "edit", "--agent", "codex")
-        self.run_cmd(*self.job_worker)
-        job, other = self.show(1), self.show(2)
-        self.assertEqual((job["status"], job["memo"]), ("review", "All done"))
-        self.assertEqual((other["status"], other["memo"]), ("completed", "codex memo"))
-        log = self.run_cmd(Orc, "logs", "1")
-        self.assertIn("Reading files\n> Bash ls -la\n  1\n  2\n  3\n  (2 more lines)\nAll done\n", log)
-        self.assertIn("> make\n  ok\ncodex memo\n", self.run_cmd(Orc, "logs", "2"))
-        record = (self.home / "runs" / other["session"] / "resume.env").read_text()
-        self.assertTrue(record.endswith("session=0199a213-81c0-7800-8aa1-bbab2a035a53\n"), record)
-        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
-        self.assertEqual(code, 0, out)
-        self.assertIn("saved to " + job["branch"] + " and pushed", out)
-        self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
-        self.assertEqual(self.origin("show", job["branch"] + ":edited"), "by job")
-        subjects = self.origin("log", "--format=%s", job["branch"]).splitlines()
-        self.assertEqual(subjects[:2], ["Orc session for assignment 1", "Orc assignment 1"])
-        self.assertIn("were saved to", self.orc("thread", 1)[-1]["body"])
-        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
-        self.assertIn("No new changes", out)
-        self.assertIn(" -- my-login .local/bin/orc _oracle open demo 1 ", (self.home.parent / "ssh-calls").read_text())
-        # A push that failed is made up for the next time, even without new changes.
-        hook = self.home.parent / "origin.git/hooks/pre-receive"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o700)
-        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "late"), ("WROTE late", "exit")])
-        self.assertEqual(code, 3, out)
-        self.assertIn("push failed", out)
-        hook.unlink()
-        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
-        self.assertEqual(code, 0, out)
-        self.assertEqual(self.origin("show", job["branch"] + ":late"), "by hand")
+    def end_sessions(self):
+        for run in (self.home / "runs").glob("orc-*"):
+            subprocess.run(["tmux", "-L", run.name, "kill-server"], env=self.env, capture_output=True, check=False)
 
-    def test_oracle_attach_takes_over_a_running_job(self):
-        self.fake_oracle()
-        worker = self.start_job()
-        code, out = self.on_terminal("attach", 1, say=[("[y/N]", "n")])
-        self.assertEqual((code, self.show()["status"]), (1, "running"), out)
-        self.assertIn("Nothing changed", out)
-        code, out = self.on_terminal("attach", 1, "--yes", say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
-        self.assertEqual(code, 0, out)
-        worker.wait(30)
-        job = self.show()
-        self.assertEqual(job["status"], "stopped")
-        self.assertEqual(self.origin("show", job["branch"] + ":edited"), "by job")
-        self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
+    def stay(self):
+        """A worker that waits for more, like the service on a laptop."""
+        worker = subprocess.Popen([a for a in self.job_worker if a != "--drain"], env=self.env, cwd=self.repo,
+                                  stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: worker.poll() is None and (worker.terminate(), worker.wait(40)))
+        return worker
 
-    def fake_laptop(self):
-        """The agents of fake_oracle, run by laptop-job.sh as you."""
+    def ends(self, n=1):
+        self.until(lambda: self.show(n)["run_status"] != "running" and self.show(n)["status"] != "queued")
+        return self.show(n)
+
+    def branch_file(self, name, n=1):
+        return self.git("--git-dir", self.branches, "show", self.show(n)["branch"] + ":" + name)
+
+    def fake_agents(self, server):
+        """The agents of fake_oracle, on a server as another user, or on a laptop as you."""
         self.fake_oracle()
+        self.branches = str(self.home.parent / "origin.git") if server else str(self.repo / ".git")
+        if server:
+            return
         (self.home / "launch/demo").unlink()
         tools = self.home.parent / "tools"
         claude = tools / "claude"
@@ -2048,61 +2075,155 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
         (tools / "opencode").write_text(f"""#!{PY}
 import json,sys
 a=sys.argv[1:]
-assert a[:4]==['run','--format','json','--standalone'] and a[-2]=='--' and a[-1].startswith('edit')
+assert a[:4]==['run','--format','json','--standalone'] and a[4]=='--session' and a[5].startswith('ses_')
+assert a[-2]=='--' and a[-1].startswith('# Edit things')
 def emit(type,**part): print(json.dumps(dict(type=type,sessionID='ses_d5d91bfa2ffewWPp3gYeTNFNNf',part=part)),flush=True)
 emit('step_start')
 emit('tool_use',tool='bash',state=dict(input=dict(command='make'),output='ok'))
 emit('text',text='opencode memo')
 """)
         (tools / "opencode").chmod(0o700)
-        script = Path(__file__).resolve().parent.parent / "scripts/laptop-job.sh"
-        self.job_worker = [Orc, "worker", "--name", "laptop", "--agent", "claude,codex,opencode", "--drain",
-                           "--", "bash", str(script)]
+        self.job_worker = [Orc, "worker", "--name", "laptop", "--agent", "claude,codex,opencode", "--chats", "--drain",
+                           "--", "bash", str(SCRIPTS / "job.sh")]
 
-    def laptop_file(self, name):
-        return self.git("show", self.show()["branch"] + ":" + name)
+    def places(self):
+        """Both ways to run an agent, each in a project of its own."""
+        for server in (True, False):
+            with self.subTest(server=server):
+                if not server:
+                    self.doCleanups()
+                    self.setUp()
+                self.fake_agents(server)
+                yield server
 
-    def test_laptop_reports_and_reopens(self):
-        self.fake_laptop()
-        for agent in ("claude", "codex", "opencode"):
-            self.orc("assign", "edit", "--agent", agent)
+    def test_a_job_reports_and_opens_again(self):
+        for server in self.places():
+            agents = ("claude", "codex") if server else ("claude", "codex", "opencode")
+            for agent in agents:
+                self.orc("run", "# Edit things\nedit", "--agent", agent)
+            self.run_cmd(*self.job_worker)
+            jobs = [self.show(n + 1) for n in range(len(agents))]
+            self.assertEqual([j["memo"] for j in jobs], ["All done", "codex memo", "opencode memo"][:len(jobs)])
+            self.assertEqual([j["status"] for j in jobs], ["review", "completed", "completed"][:len(jobs)])
+            self.assertIn("Reading files\n> Bash ls -la\n  1\n  2\n  3\n  (2 more lines)\nAll done\n", self.run_cmd(Orc, "watch", "1"))
+            self.assertIn("> make\n  ok\ncodex memo\n", self.run_cmd(Orc, "watch", "2"))
+            session = lambda job: (self.home / "runs" / job["session"] / "session").read_text()
+            self.assertEqual(session(jobs[1]), "0199a213-81c0-7800-8aa1-bbab2a035a53")
+            if not server:
+                self.assertEqual(session(jobs[2]), "ses_d5d91bfa2ffewWPp3gYeTNFNNf")
+            # The report is in the commit.
+            said = self.git("--git-dir", self.branches, "log", "-1", "--format=%B", jobs[0]["branch"])
+            self.assertEqual(said, "Edit things\n\nAll done\n\nOrc: demo/1")
+            self.assertIn("orc attach 1", self.run_cmd(Orc, "show", "1"))
+            before = self.run_cmd(Orc, "watch", "1")
+            self.stay()
+            code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
+            self.assertEqual(code, 0, out)
+            self.assertIn("saved on " + jobs[0]["branch"], out)
+            job = self.show()
+            self.assertEqual((job["status"], job["memo"], job["run"]), ("review", "All done", jobs[0]["run"]))
+            self.assertEqual((self.branch_file("edited"), self.branch_file("extra")), ("by job", "by hand"))
+            tip = self.git("--git-dir", self.branches, "rev-parse", job["branch"])
+            code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+            self.assertEqual((code, self.show()["status"]), (0, "review"), out)
+            self.assertEqual(self.git("--git-dir", self.branches, "rev-parse", job["branch"]), tip)
+            self.assertEqual(self.run_cmd(Orc, "watch", "1"), before)
+            # A closed job opens too, and is closed again unless something changed.
+            self.orc("close", 1)
+            self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+            self.assertEqual(self.show()["status"], "completed")
+            self.on_terminal("attach", 1, say=[("RESUMED", "late"), ("WROTE late", "exit")])
+            self.assertEqual(self.show()["status"], "review")
+
+    def test_attach_takes_over_a_running_job(self):
+        for server in self.places():
+            self.orc("run", "wait for go", "--agent", "claude")
+            self.stay()
+            edited = lambda: (self.job_copy() if server else self.home / "runs" / self.show()["session"]) / "work/edited"
+            self.until(lambda: self.show()["session"] and edited().exists())
+            code, out = self.on_terminal("attach", 1, say=[("[y/N]", "n")])
+            self.assertEqual((code, self.show()["status"]), (1, "running"), out)
+            self.assertIn("Nothing changed", out)
+            code, out = self.on_terminal("attach", 1, say=[("[y/N]", "y"), ("RESUMED", "extra"), ("WROTE extra", "exit")])
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.show()["status"], "review")
+            self.assertEqual((self.branch_file("edited"), self.branch_file("extra")), ("by job", "by hand"))
+            self.assertEqual(len(self.show()["runs"]), 1)
+
+    def test_a_chat_stays_until_it_is_closed(self):
+        for server in self.places():
+            self.stay()
+            code, out = self.on_terminal("chat", "--agent", "claude", "hello there",
+                                         say=[("STARTED hello there", "one"), ("WROTE one", "exit")])
+            self.assertEqual(code, 0, out)
+            self.assertEqual((self.show()["status"], self.branch_file("one")), ("idle", "by hand"))
+            # The first message is not sent again.
+            code, out = self.on_terminal("attach", 1, say=[("RESUMED", "two"), ("WROTE two", "\x02d")])
+            self.assertNotIn("RESUMED hello", out)
+            self.assertIn("goes on without you", out)
+            self.assertEqual(self.show()["status"], "running")
+            first = set(self.units.iterdir())
+            # Coming back finds the same agent. A lost connection does not end it either.
+            self.on_terminal("attach", 1, say=[("WROTE two", "three")], hangup="WROTE three")
+            self.assertEqual(self.show()["status"], "running")
+            self.orc("stop", 1)
+            self.assertEqual(self.ends()["status"], "idle")
+            self.assertEqual((self.branch_file("two"), self.branch_file("three")), ("by hand", "by hand"))
+            self.run_cmd(Orc, "merge", "1")  # a merge leaves it open
+            self.assertEqual(self.show()["status"], "idle")
+            self.on_terminal("attach", 1, say=[("RESUMED", "four")], hangup="WROTE four")
+            self.orc("close", 1)
+            self.assertEqual(self.ends()["status"], "completed")
+            self.assertEqual(self.branch_file("four"), "by hand")
+            self.orc("close", 1, ok=False)
+            self.orc("retry", 1, ok=False)
+            code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+            self.assertEqual((code, self.show()["status"], len(self.show()["runs"])), (0, "idle", 1), out)
+            self.until(lambda: not list(self.units.iterdir()))
+            # What still cleans up after one agent cannot end the next one, which has another name.
+            self.on_terminal("attach", 1, say=[("RESUMED", "five")], hangup="WROTE five")
+            self.assertEqual(len(first | set(self.units.iterdir())), 2 if server else 0)
+
+    def test_an_agent_nobody_talks_to_ends(self):
+        for _ in self.places():
+            self.env["ORC_CHAT_IDLE"] = "2"
+            self.stay()
+            self.on_terminal("chat", "--agent", "claude", say=[("STARTED", "one")], hangup="WROTE one")
+            self.assertEqual(self.ends()["status"], "idle")
+            self.assertEqual(self.branch_file("one"), "by hand")
+            code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
+            self.assertEqual(code, 0, out)
+
+    def test_attach_failures(self):
+        self.fake_agents(False)
+        self.orc("run", "edit", "--agent", "claude")
+        attach = lambda n=1: self.on_terminal("attach", n)[1]
+        self.assertIn("never ran", attach())
         self.run_cmd(*self.job_worker)
-        jobs = [self.show(n) for n in (1, 2, 3)]
-        self.assertEqual([j["memo"] for j in jobs], ["All done", "codex memo", "opencode memo"])
-        self.assertEqual([j["status"] for j in jobs], ["review", "completed", "completed"])
-        self.assertIn("Reading files\n> Bash ls -la\n  1\n", self.run_cmd(Orc, "logs", "1"))
-        self.assertIn("> bash make\n  ok\nopencode memo\n", self.run_cmd(Orc, "logs", "3"))
-        record = (self.home / "runs" / jobs[2]["session"] / "resume.env").read_text()
-        self.assertTrue(record.endswith("session=ses_d5d91bfa2ffewWPp3gYeTNFNNf\n"), record)
-        self.assertIn("orc attach 1", self.run_cmd(Orc, "show", "1"))
-        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
-        self.assertEqual(code, 0, out)
-        self.assertIn("saved to " + jobs[0]["branch"], out)
-        self.assertEqual((self.laptop_file("edited"), self.laptop_file("extra")), ("by job", "by hand"))
-        self.assertIn("were saved to", self.orc("thread", 1)[-1]["body"])
-        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
-        self.assertEqual(code, 0, out)
-        self.assertIn("No new changes", out)
-
-    def start_laptop_job(self):
-        self.orc("assign", "wait for go", "--agent", "claude")
-        worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
-        self.addCleanup(lambda: worker.poll() is None and worker.kill())
-        self.until(lambda: self.show()["session"] and
-                   (self.home / "runs" / self.show()["session"] / "work/edited").exists())
-        return worker
-
-    def test_laptop_attach_takes_over_a_running_job(self):
-        self.fake_laptop()
-        worker = self.start_laptop_job()
-        code, out = self.on_terminal("attach", 1, say=[("[y/N]", "n")])
-        self.assertEqual((code, self.show()["status"]), (1, "running"), out)
-        self.assertIn("on this computer", out)
-        code, out = self.on_terminal("attach", 1, say=[("[y/N]", "y"), ("RESUMED", "extra"), ("WROTE extra", "exit")])
-        self.assertEqual(code, 0, out)
-        self.assertEqual(worker.wait(30), 0)
-        self.assertEqual(self.show()["status"], "stopped")
-        self.assertEqual((self.laptop_file("edited"), self.laptop_file("extra")), ("by job", "by hand"))
+        self.assertIn("needs a terminal", self.run_cmd("sh", "-c", f"'{Orc}' attach 1 2>&1 || true"))
+        # Without its worker nothing opens, and the job is what it was.
+        self.assertIn("laptop does not answer", attach())
+        self.assertEqual((self.show()["status"], self.show()["policy"]), ("review", "submitted"))
+        # Another machine does not take it.
+        self.orc("chat", "--agent", "claude")
+        other = [a if a != "laptop" else "desk" for a in self.job_worker]
+        self.rpc("open", id="1")
+        chat = subprocess.Popen(other, env=self.env, cwd=self.repo, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: chat.poll() is None and (chat.terminate(), chat.wait(40)))
+        self.until(lambda: self.show(2)["status"] == "running")
+        self.assertEqual(self.show()["status"], "queued")
+        self.orc("stop", 1)
+        self.assertEqual(self.show()["status"], "review")
+        self.orc("stop", 2)
+        self.ends(2)
+        run = self.home / "runs" / self.show(2)["session"]
+        chat.wait(30)
+        # Its files can be gone. The branch has everything.
+        self.git("worktree", "remove", "--force", str(run / "work"))
+        self.job_worker = other
+        self.stay()
+        code, out = self.on_terminal("attach", 2, say=[("RESUMED", "back"), ("WROTE back", "exit")])
+        self.assertEqual((code, self.branch_file("back", 2)), (0, "by hand"), out)
 
     def test_laptop_ends_what_the_agent_started(self):
         note = self.home.parent / "child"
@@ -2119,8 +2240,8 @@ emit('text',text='opencode memo')
         self.addCleanup(bystander.kill)
         for n, waits in ((1, True), (2, False)):
             note.unlink(missing_ok=True)
-            self.orc("assign", "x")
-            worker = subprocess.Popen([Orc, "worker", "--name", "laptop-x", "--once", "--", PY, "-c", code % waits], env=self.env, cwd=self.repo)
+            self.orc("run", "x")
+            worker = subprocess.Popen([Orc, "worker", "--name", "any", "--once", "--", PY, "-c", code % waits], env=self.env, cwd=self.repo)
             self.addCleanup(lambda w=worker: w.poll() is None and w.kill())
             if waits:
                 self.until(lambda: note.exists() and note.read_text())
@@ -2131,43 +2252,8 @@ emit('text',text='opencode memo')
             self.assertTrue(gone())
         self.assertIsNone(bystander.poll())
 
-    def test_laptop_closed_terminal_still_saves(self):
-        self.fake_laptop()
-        self.orc("assign", "edit", "--agent", "claude")
-        self.run_cmd(*self.job_worker)
-        self.on_terminal("attach", 1, say=[("RESUMED", "extra")], hangup=True)
-        self.until(lambda: any("saved to" in m["body"] for m in self.orc("thread", 1)))
-        self.assertEqual(self.laptop_file("extra"), "by hand")
-
-    def test_laptop_attach_failures(self):
-        self.fake_laptop()
-        self.orc("assign", "edit", "--agent", "claude")
-        self.run_cmd(*self.job_worker)
-        run = self.home / "runs" / self.show()["session"]
-        self.assertIn("needs a terminal", self.run_cmd("sh", "-c", f"'{Orc}' attach 1 2>&1 || true"))
-        import fcntl
-        fd = os.open(run, os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        self.assertIn("already open", self.on_terminal("attach", 1)[1])
-        os.close(fd)
-        record = (run / "resume.env").read_text()
-        (run / "resume.env").unlink()
-        self.assertIn("no conversation", self.on_terminal("attach", 1)[1])
-        (run / "resume.env").write_text(record)
-        run.rename(run.parent / "moved")
-        self.assertIn("another computer, laptop", self.on_terminal("attach", 1)[1])
-
-    def test_oracle_dropped_connection_still_saves(self):
-        self.fake_oracle()
-        self.orc("assign", "edit")
-        self.run_cmd(*self.job_worker)
-        self.on_terminal("attach", 1, say=[("RESUMED", "extra")], hangup=True)
-        self.until(lambda: any("saved to" in m["body"] for m in self.orc("thread", 1)))
-        self.assertEqual(self.origin("show", self.show()["branch"] + ":extra"), "by hand")
-        self.until(lambda: not list(self.units.iterdir()))
-
-    def test_oracle_watch_does_not_disturb(self):
-        self.fake_oracle()
+    def test_watch_does_not_disturb(self):
+        self.fake_agents(True)
         worker = self.start_job()
         watch = subprocess.Popen([Orc, "watch", "1"], env=self.env, cwd=self.repo, stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: watch.poll() is None and watch.kill())
@@ -2181,52 +2267,28 @@ emit('text',text='opencode memo')
         self.assertIn("All done", watch.communicate(timeout=30)[0])
         self.assertEqual((worker.wait(30), self.show()["memo"]), (0, "All done"))
 
-    def test_oracle_attach_failures(self):
-        self.fake_oracle()
-        self.orc("assign", "edit")
+    def test_work_that_cannot_be_saved_stays_in_the_copy(self):
+        self.fake_agents(True)
+        self.orc("run", "edit")
         self.run_cmd(*self.job_worker)
-        job = self.show()
-        run = self.home / "runs" / job["session"]
-
-        def error(*args):
-            r = subprocess.run([Orc, *map(str, args)], env=self.env, cwd=self.repo, capture_output=True,
-                               text=True, stdin=subprocess.DEVNULL, timeout=30)
-            self.assertNotEqual(r.returncode, 0, r.stdout)
-            return r.stderr
-        self.assertIn("needs a terminal", error("attach", 1))
-        for bad in ("-oProxyCommand=evil", "host;id", "a b"):
-            (self.home / "server").write_text(bad)
-            self.assertIn("nvalid name", error("attach", 1))
-        (self.home / "server").unlink()
-        self.assertIn("orc login", error("attach", 1))
-        self.assertFalse((self.home.parent / "ssh-calls").exists())
-        (self.home / "server").write_text("my-login\n")
-        import fcntl
-        fd = os.open(run, os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        self.assertIn("open in orc attach", error("retry", 1))
-        self.assertIn("open in orc attach", self.cleanup())
-        code, out = self.on_terminal("attach", 1)
-        self.assertIn("already open", out)
-        os.close(fd)
-        # Orc's own checkout is in the way. The work stays in the copy, and is not cleaned up.
-        (run / "work/blocker").write_text("x")
+        blocker = self.home / "runs" / self.show()["session"] / "work/extra"
+        blocker.write_text("x")
+        self.stay()
         code, out = self.on_terminal("attach", 1, say=[("RESUMED", "extra"), ("WROTE extra", "exit")])
-        self.assertEqual(code, 3, out)
-        self.assertIn("NOT saved", out)
-        self.assertIn("NOT saved", self.orc("thread", 1)[-1]["body"])
+        self.assertEqual(self.show()["status"], "failed", out)
+        self.assertIn("NOT committed", self.show()["detail"])
         self.assertIn("uncommitted work", self.cleanup())
-        (run / "work/blocker").unlink()
+        blocker.unlink()
         code, out = self.on_terminal("attach", 1, say=[("RESUMED", "exit")])
-        self.assertEqual(self.origin("show", job["branch"] + ":extra"), "by hand")
+        self.assertEqual(self.branch_file("extra"), "by hand")
         self.assertIn("removed", self.cleanup())
-        code, out = self.on_terminal("attach", 1)
-        self.assertIn("was cleaned up", out)
-        self.assertNotEqual(code, 0)
+        # Without the copy it starts from the branch.
+        code, out = self.on_terminal("attach", 1, say=[("RESUMED", "last"), ("WROTE last", "exit")])
+        self.assertEqual((self.branch_file("extra"), self.branch_file("last")), ("by hand", "by hand"), out)
 
-    def test_oracle_cleanup(self):
-        self.fake_oracle()
-        self.orc("assign", "edit")
+    def test_cleanup_of_copies(self):
+        self.fake_agents(True)
+        self.orc("run", "edit")
         self.run_cmd(*self.job_worker)
         saved = self.job_copy()
         self.assertIn("0 hours ago, kept for 1", self.cleanup(1))
@@ -2239,33 +2301,36 @@ emit('text',text='opencode memo')
                  "commit", "-q", "--allow-empty", "-m", "x")
         self.assertIn("another Git repository", self.cleanup())
         (saved / "work/nested").rename(self.home.parent / "nested")
-        # The next job cleans up by itself. A stopped job's unsaved files stay.
-        self.env["ORACLE_RESUME_HOURS"] = "0"
-        self.orc("assign", "edit")
+        # The next job cleans up by itself.
+        self.env["ORC_COPY_HOURS"] = "0"
+        self.orc("run", "edit")
         self.run_cmd(*self.job_worker)
         self.assertFalse(saved.exists())
-        self.assertIn(f"removed {saved}", self.run_cmd(Orc, "logs", "2"))
-        self.orc("assign", "wait")
+        self.assertIn(f"removed {saved}", self.run_cmd(Orc, "watch", "2"))
+        self.env["ORC_COPY_HOURS"] = "72"
+        self.orc("run", "wait")
         worker = subprocess.Popen(self.job_worker, env=self.env, cwd=self.repo)
         self.until(lambda: self.show(3)["session"] and (self.job_copy(3) / "work/edited").exists())
-        self.assertIn("job is running", self.cleanup())
+        self.assertIn("still in use", self.cleanup())
+        # What a stopped job did is saved too.
         self.orc("stop", 3)
         worker.wait(30)
         self.until(lambda: not list(self.units.iterdir()))
-        self.assertIn("uncommitted work", self.cleanup())
-        self.assertTrue((self.job_copy(3) / "work/edited").exists())
-        code, out = self.on_terminal("attach", 3, say=[("RESUMED", "exit")])
-        self.assertEqual(self.origin("show", self.show(3)["branch"] + ":edited"), "by job")
-        self.cleanup()
-        self.assertEqual(list((self.agent / "jobs").iterdir()), [])
+        self.assertEqual((self.show(3)["status"], self.branch_file("edited", 3)), ("stopped", "by job"))
+        subject = self.git("--git-dir", self.branches, "log", "-1", "--format=%s", self.show(3)["branch"])
+        self.assertEqual(subject, "wait (stopped, INCOMPLETE work)")
+        self.stay()
+        self.on_terminal("chat", "--agent", "claude", say=[("STARTED", "exit")])
+        self.assertIn("an open chat", self.cleanup())
+        self.assertEqual([p.name for p in (self.agent / "jobs").iterdir()], [self.show(4)["session"]])
 
     def test_race(self):
-        self.orc("assign", "one")
+        self.orc("run", "one")
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
             list(
                 pool.map(lambda i: self.worker("print(42)", "--name", str(i)), range(6))
             )
-        self.assertEqual(len(self.orc("runs", 1)), 1)
+        self.assertEqual(len(self.show(1)["runs"]), 1)
         self.assertEqual(self.show()["status"], "completed")
 
     def test_invalid(self):
@@ -2276,7 +2341,7 @@ emit('text',text='opencode memo')
             ("worker", "--once", "--concurrency", "0", "--", PY),
         ):
             self.orc(*args, ok=False)
-        self.assertEqual(self.orc("list"), [])
+        self.assertEqual(self.orc("log"), [])
 
 
 if __name__ == "__main__":

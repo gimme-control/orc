@@ -1,0 +1,20 @@
+# How to run Claude Code. An agent's file sets two commands from these variables:
+#   prompt     the task, or the first message of a chat, which can be empty
+#   model      --model NAME, or nothing
+#   session    the ID of the conversation. Set it here if the agent accepts one, or else
+#              agent-log.py saves the one it picks.
+#   isolated   not 0 when it runs as another user, on a copy
+#   ORC_RESUME 1 when the conversation is opened again
+# job works alone and gets the prompt on stdin. chat is for a person, in a terminal.
+session=${session:-$(</proc/sys/kernel/random/uuid)}
+mode=auto strict=()
+# On a server file edits are accepted, and what would ask is refused.
+if (( isolated )); then mode=acceptEdits strict=(--strict-mcp-config); fi
+job=(claude -p --permission-mode "$mode" --permission-prompts none --strict-mcp-config
+  --session-id "$session" --output-format stream-json --verbose "${model[@]}")
+# A conversation without a message was never saved, so it cannot be resumed.
+chat=(bash -c 'how=--session-id
+  if compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/$0.jsonl" >/dev/null; then how=--resume; fi
+  exec claude "$how" "$0" "$@"' "$session" "${strict[@]}" "${model[@]}" ${prompt:+"$prompt"})
+# For server.sh: where a login is saved, and how to log in.
+credentials=.claude/.credentials.json login="claude auth login"

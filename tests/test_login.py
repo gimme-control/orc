@@ -6,6 +6,7 @@ Git are real. Only ssh, sudo, systemd and the agents are fake.
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,7 @@ class Login(unittest.TestCase):
             if real := shutil.which(name):
                 (self.basics/name).symlink_to(real)
         self.install(self.laptop)
+        (self.tmp/"agents").write_text("claude codex")  # for all users of the server
         # Fakes, first on both machines' PATH.
         self.fake(self.laptop, "ssh", f'''
 echo "$*" >> "{self.tmp}/ssh"
@@ -41,7 +43,7 @@ while [[ $1 == -* ]]; do [[ $1 != -[op] ]] || shift; shift; done
 [[ $1 == {SERVER} ]] || {{ echo "ssh: Could not resolve hostname $1" >&2; exit 255; }}
 shift
 cd "{self.server}"
-exec env -i HOME="{self.server}" USER=me LC_ALL=C PATH="{self.server}/fake:{self.basics}" bash -c "$*"
+exec env -i HOME="{self.server}" USER=me LC_ALL=C TERM=xterm ORC_AGENTS="$(cat "{self.tmp}/agents")" PATH="{self.server}/fake:{self.basics}" bash -c "$*"
 ''')
         for name, code in (("sudo", 'while [[ $1 == -* ]]; do [[ $1 != -u ]] || shift; shift; done\n'
                                     'case $1 in useradd|chown|systemd-run|apt-get) echo "$*" >> ../calls 2>/dev/null ;;\n'
@@ -55,6 +57,7 @@ exec env -i HOME="{self.server}" USER=me LC_ALL=C PATH="{self.server}/fake:{self
   --home "$HOME/.local/state/orc-projects/${{3#orc-backup-}}/state" daily'''.replace("${3#orc-backup-}", "$(u=${3#orc-backup-}; echo ${u%.service})")
         for home in (self.laptop, self.server):
             self.fake(home, "systemctl", systemctl)
+            self.fake(home, "hostname", f"echo {home.name}")
         self.fake(self.server, "gh", "echo GitHub must not be needed >&2; exit 9")
         self.git("init", "-qb", "main")
         self.git("config", "user.name", "T")
@@ -70,7 +73,7 @@ exec env -i HOME="{self.server}" USER=me LC_ALL=C PATH="{self.server}/fake:{self
         subprocess.run(["cmake", "--install", Orc.parent, "--prefix", home/".local"], check=True, capture_output=True)
 
     def fake(self, home, name, code):
-        # laptop-service.sh sets its own PATH, which starts there.
+        # service.sh sets its own PATH, which starts there.
         folder = home/(".local/bin" if home == self.laptop else "fake")
         folder.mkdir(exist_ok=True)
         (folder/name).write_text("#!/bin/bash\n"+code+"\n")
@@ -107,13 +110,14 @@ exec env -i HOME="{self.server}" USER=me LC_ALL=C PATH="{self.server}/fake:{self
     def server_worker(self, code, name="My-App"):
         """Run the worker unit that init wrote, as systemd would, with CODE as the job script."""
         unit = (self.server/f"etc/orc-worker-{name}@.service").read_text()
-        line = next(l for l in unit.splitlines() if l.startswith("ExecStart=")).split("=", 1)[1].split(" -- ")[0]
+        line = shlex.split(next(l for l in unit.splitlines() if l.startswith("ExecStart=")).split("=", 1)[1])
+        line = line[:line.index("--save")]  # that goes with the real job script
         env = dict(HOME=str(self.server), USER="me", PATH=f"{self.server}/fake:{self.server}/.local/bin:{self.basics}")
         for l in unit.splitlines():
             if l.startswith("Environment=ORC_"):
                 env.update(v.split("=", 1) for v in l.split("=", 1)[1].split() if not v.startswith("ORC_MIN"))
         cwd = next(l for l in unit.splitlines() if l.startswith("WorkingDirectory=")).split("=", 1)[1]
-        return self.run_cmd(*line.split(), "--", "bash", "-c", code, cwd=cwd, env=env)
+        return self.run_cmd(*line, "--", "bash", "-c", code, cwd=cwd, env=env)
 
     # Login
 
@@ -147,7 +151,7 @@ case $1 in
 esac''')
         self.orc("login", SERVER)
         self.assertEqual((self.server/"builds").read_text(), "built\n")
-        self.assertTrue((self.server/".local/share/orc/scripts/oracle-job.sh").is_file())
+        self.assertTrue((self.server/".local/share/orc/scripts/isolated.sh").is_file())
         self.orc("login", SERVER)  # same version, nothing to do
         self.assertEqual((self.server/"builds").read_text(), "built\n")
         old = self.server/".local/bin/orc"
@@ -160,7 +164,7 @@ esac''')
 
     def test_login_says_which_agents_need_signing_in(self):
         self.install(self.server)
-        self.fake(self.server, "claude", "exit 0")
+        (self.tmp/"agents").write_text("claude")
         self.fake(self.server, "sudo", 'while [[ $1 == -* ]]; do [[ $1 != -u ]] || shift; shift; done\n'
                                        '[[ $1 != test ]] || exit 1\ncase $1 in useradd|install) ;; *) exec "$@" ;; esac')
         text = self.orc("login", SERVER)
@@ -208,7 +212,7 @@ esac''')
         self.assertIn("orc init OTHER-NAME", self.orc("init", ok=False, cwd=other))
         self.orc("init", "other", cwd=other)
         self.assertEqual(self.rows("log"), [])
-        self.assertIn("other", self.orc("context", cwd=other))
+        self.assertIn("other", self.orc("status", cwd=other))
 
     def test_init_explains_what_is_missing(self):
         empty = self.laptop/"empty"
@@ -226,10 +230,10 @@ esac''')
     def test_without_a_login_it_runs_here(self):
         self.fake(self.laptop, "claude", "exit 0")
         self.assertIn("this computer", self.orc("init"))
-        self.assertIn("laptop --user enable --now orc-My-App-laptop", (self.tmp/"systemctl").read_text())
-        unit = (self.laptop/".config/systemd/user/orc-My-App-laptop.service").read_text()
+        self.assertIn("laptop --user enable --now orc-worker-My-App", (self.tmp/"systemctl").read_text())
+        unit = (self.laptop/".config/systemd/user/orc-worker-My-App.service").read_text()
         self.assertNotIn("--connect", unit)
-        self.assertEqual(self.rows("context")[0]["coordinator"], "local")
+        self.assertEqual(self.rows("status")[0]["coordinator"], "local")
         self.assertFalse((self.tmp/"ssh").exists())
 
     def test_without_a_login_or_agents_it_still_works(self):
@@ -243,9 +247,9 @@ esac''')
     def test_local_and_server_can_be_swapped(self):
         self.ready()
         self.orc("init", "--local")
-        self.assertEqual(self.rows("context")[0]["coordinator"], "local")
+        self.assertEqual(self.rows("status")[0]["coordinator"], "local")
         self.orc("init")
-        self.assertEqual(self.rows("context")[0]["coordinator"], SERVER)
+        self.assertEqual(self.rows("status")[0]["coordinator"], SERVER)
 
     def test_init_takes_over_a_project_from_an_older_orc(self):
         """Older versions used GitHub and an SSH alias for each project."""
@@ -258,7 +262,7 @@ esac''')
         (self.laptop/".local/state/orc/routes").mkdir(parents=True)
         (self.laptop/".local/state/orc/routes/My-App").write_text("orc-old-alias\n")
         self.ready()
-        self.assertEqual(self.rows("context")[0]["coordinator"], SERVER)
+        self.assertEqual(self.rows("status")[0]["coordinator"], SERVER)
         self.assertIn("orc/orc-1-1-old", self.git("branch", "--list", cwd=self.project()/"repo.git"))
         self.orc("run", "x")
         self.server_worker("echo new > made")
@@ -269,13 +273,13 @@ esac''')
         for args in (("login", SERVER), ("init",)):
             self.assertIn("denied", self.orc(*args, ok=False, env=self.env(ORC_MAIL="m-1")))
 
-    def test_laptop_also_works_for_a_server_project(self):
+    def test_this_computer_also_works_for_a_server_project(self):
         self.fake(self.laptop, "claude", "exit 0")
         self.install(self.server)
         self.orc("login", SERVER)
-        self.orc("init", "--laptop")
-        unit = (self.laptop/".config/systemd/user/orc-My-App-laptop.service").read_text()
-        self.assertIn(f"--connect {SERVER}", unit)
+        self.orc("init", "--here")
+        unit = (self.laptop/".config/systemd/user/orc-worker-My-App.service").read_text()
+        self.assertIn(f"--connect {SERVER} --name laptop ", unit)
         # Its worker takes a job and the agent inside can report back.
         self.orc("worker", "--connect", SERVER, "--name", "laptop", "--agent", "claude", "--once", "--", "true")
         self.orc("run", "--machine", "laptop", "--agent", "claude", "x")
@@ -307,7 +311,7 @@ esac''')
         self.assertEqual(self.orc("--json", "reply", 1, "--request-id", "again", "--", "more").count('"replayed":"1"'), 1)
         job, before = self.rows("show", 2)[0], self.rows("show", 1)[0]
         self.assertIn(f'"from":"{before["branch"]}"', made)
-        self.assertEqual((job["base"], job["tags"]), (self.git("rev-parse", before["branch"]), "@oracle"))
+        self.assertEqual((job["base"], job["tags"]), (self.git("rev-parse", before["branch"]), "@server"))
         self.server_worker("cat made")
         self.assertEqual(self.rows("show", 2)[0]["status"], "completed")
         # That one changed nothing, so the server has no branch of it.
@@ -365,12 +369,12 @@ esac''')
         self.orc("run", "x")
         self.assertEqual(len(self.rows("log")), 1)
 
-    def test_chat_uses_live_oracle_terminal(self):
+    def test_chat_uses_the_live_terminal_on_the_server(self):
         self.ready()
         self.assertIn("--chats", (self.server/"etc/orc-worker-My-App@.service").read_text())
         self.rows("chat", "--model", "opus")
         request = dict(v="1", op="claim", project="My-App", agent="claude", slots="2",
-                       worker="oracle", tags="", interactive="0", chats="1")
+                       worker="server", tags="", interactive="0", chats="1", host=".")
         result = subprocess.run([self.server/".local/bin/orc", "serve", "--project", "My-App"],
                                 env=self.env(self.server), input=json.dumps(request)+"\n",
                                 text=True, capture_output=True, check=True)
@@ -380,26 +384,31 @@ esac''')
         (run/"ready").touch()
         self.fake(self.server, "tmux", 'echo "$*"')
         self.assertEqual(self.orc("watch", 1).strip(), f"-L {label} attach-session -t ={label} -r")
-        self.assertEqual(self.orc("attach", 1).strip(), f"-L {label} attach-session -t ={label}")
+        self.assertIn(f"-L {label} attach-session -t ={label}\n", self.orc("attach", 1))
         self.assertEqual(self.rows("show", 1)[0]["status"], "running")
 
-    def test_attach_uses_the_login(self):
+    def test_attach_opens_a_job_on_the_server(self):
         self.ready()
         self.orc("run", "x")
         self.server_worker("echo done")
-        (self.tmp/"ssh").write_text("")
-        p = subprocess.run(["script", "-qec", "orc attach 1", "/dev/null"], env=self.env() | {
-                           "PATH": self.env()["PATH"]+":/usr/bin"}, cwd=self.repo, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=30)
-        last = (self.tmp/"ssh").read_text().splitlines()[-1]
-        self.assertIn(f"{SERVER} .local/bin/orc _oracle open My-App 1 orc-1-1-", last, p.stdout)
+        p = subprocess.Popen(["script", "-qec", "orc attach 1", "/dev/null"], env=self.env(TERM="xterm") | {
+                             "PATH": self.env()["PATH"]+":/usr/bin"}, cwd=self.repo, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        while self.rows("show", 1)[0]["status"] != "queued":
+            self.assertIsNone(p.poll())
+        self.server_worker("echo opened here > made; sleep 2")
+        out = p.communicate(timeout=30)[0]
+        self.assertIn("Job 1 is review", out)
+        self.assertIn(f"-tt -oServerAliveInterval=15 -- {SERVER} .local/bin/orc attach 1 --project My-App",
+                      (self.tmp/"ssh").read_text())
+        self.assertIn("+opened here", self.orc("diff", 1))
 
     def test_a_new_server_address_moves_every_project(self):
         self.ready()
         ssh = self.laptop/".local/bin/ssh"
         ssh.write_text(ssh.read_text().replace(SERVER, "me@moved.test"))
         self.orc("login", "me@moved.test")
-        self.assertEqual(self.rows("context")[0]["coordinator"], "me@moved.test")
+        self.assertEqual(self.rows("status")[0]["coordinator"], "me@moved.test")
         self.assertEqual(self.rows("log"), [])
 
 

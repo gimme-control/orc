@@ -103,39 +103,38 @@ def anchored(repo, commit):
 def job_state(binary, home, repo, label):
     """Ask the project's coordinator, wherever it is. Task numbers repeat across
     coordinators, so only an attempt with this exact random label counts."""
-    task = LABEL.fullmatch(label)[1]
-    def ask(op, where):
-        out = call(binary, "--json", op, task, *where, cwd=repo, env=dict(ENV, ORC_HOME=str(home)))
-        try:
-            return json.loads(out)
-        except ValueError:
-            raise Keep("coordinator sent an unreadable reply", True)
     for where in ([], ["--local"]):
         if where and not (home/"orc.sqlite3").is_file():
             break
         try:
-            run = next((r for r in ask("runs", where) if r["session"] == label), None)
+            job = json.loads(call(binary, "--json", "show", LABEL.fullmatch(label)[1], *where, cwd=repo,
+                                  env=dict(ENV, ORC_HOME=str(home))))[0]
+        except ValueError:
+            raise Keep("coordinator sent an unreadable reply", True)
         except Keep as e:
             if "assignment not found" in str(e) or "unknown project" in str(e):
                 continue
             raise
-        if run:
-            return ask("show", where)[0]["status"], run
+        for run in job["runs"]:
+            if run["session"] == label:
+                return job["status"], run
     return None
 
 
-def check_final(state, days, copy=False, used=0):
+def check_final(state, days, copy=False):
     if not state:
         raise Keep("not a job this coordinator knows")
     status, run = state
-    # A review needs the branch. The Oracle copy is only for reopening the job.
+    if status == "idle":
+        raise Keep("an open chat, close it first")
+    # A review needs the branch. The private copy is only for opening the job again.
     if status == "review" and not copy:
         raise Keep("waiting for your review, merge or close it first")
     if status == "lost" and run["status"] == "lost":
         raise Keep("worker may reconnect, retry or stop the job first")
     if status not in ("completed", "failed", "stopped", "lost", "review") or run["status"] == "running":
         raise Keep(f"job is {status}")
-    age = max(0, time.time() - max(used, int(run["finished"] or time.time())))/86400
+    age = max(0, time.time() - int(run["finished"] or time.time()))/86400
     if age < days:
         raise Keep(f"last used {age*24:.0f} hours ago, kept for {days*24:g}" if copy else
                    f"finished {age:.0f} days ago, kept for {days}")
@@ -233,7 +232,7 @@ def check_copy(copy, repo):
     run programs, so read it in a sandbox without network or sibling jobs. Its
     files are safe when a commit in Orc's own repository has exactly the same tree."""
     if call("systemctl", "list-units", "--plain", "--no-legend",
-            *(f"orc-{kind}-{copy.name}-*.service" for kind in ("job", "open"))):
+            *(f"orc-{kind}-{copy.name}-*.service" for kind in ("job", "save"))):
         raise Keep("still running")
     limits = ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateNetwork=yes",
               "PrivateDevices=yes", "PrivateTmp=yes", "MemoryMax=1G", "TasksMax=64", "RuntimeMaxSec=100",
@@ -273,17 +272,17 @@ def check_copy(copy, repo):
 
 
 def lock_run(run, stack):
-    """Share orc attach's directory lock through both inspection and removal."""
+    """Share the worker's directory lock through both inspection and removal."""
     fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stack.callback(os.close, fd)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise Keep("open in orc attach")
+        raise Keep("still in use")
 
 
 def clean(home, days, apply, binary, copies=False):
-    """Remove finished checkouts, merged branches and old Oracle copies, or only
+    """Remove finished checkouts, merged branches and old private copies, or only
     the copies. Every commit stays reachable from a branch."""
     home = home.resolve()
     if (home/"runs").is_symlink():
@@ -338,14 +337,14 @@ def clean(home, days, apply, binary, copies=False):
                 raise
         return states[repo, label]
 
-    jobs = Path(os.environ.get("ORACLE_AGENT_HOME", "/var/lib/orc-agent"))/"jobs"
+    jobs = Path(os.environ.get("ORC_AGENT_HOME", "/var/lib/orc-agent"))/"jobs"
     names, left = [], set()  # copies that stay
     if jobs.parent.is_dir():
         try:
             names = call("sudo", "-n", "-u", "orc-agent", "ls", "-1", jobs).splitlines()
         except Keep as e:
             problems += 1
-            print("kept everything, cannot list Oracle job copies:", show(e))
+            print("kept everything, cannot list the agents' copies:", show(e))
             copies = True
     for label in filter(LABEL.fullmatch, names):
         run = home/"runs"/label
@@ -353,8 +352,7 @@ def clean(home, days, apply, binary, copies=False):
             if run.is_dir():
                 lock_run(run, locks)
             repo = next((r for r in repos if state(r, label)), None)
-            record = run/"resume.env"  # attach renews its time
-            why = check_final(repo and state(repo, label), days, True, record.exists() and record.stat().st_mtime)
+            why = check_final(repo and state(repo, label), days, True)
             return why+", everything saved", check_copy(jobs/label, repo)
         with ExitStack() as locks:
             if not attempt(jobs/label, copy_check, lambda: call(
@@ -372,8 +370,8 @@ def clean(home, days, apply, binary, copies=False):
             continue
         for label in sorted(labels | tips.keys()):
             tree, ref = trees.get(label), "refs/heads/orc/"+label
-            if label in left:  # orc attach saves that copy to this branch
-                print("kept", show(tree or "branch orc/"+label)+": its Oracle copy is still there")
+            if label in left:  # opening the job saves that copy to this branch
+                print("kept", show(tree or "branch orc/"+label)+": the agent's copy is still there")
                 continue
             def tree_check():
                 why = check_final(state(repo, label), days)
@@ -480,7 +478,7 @@ def main():
     tidy.add_argument("--days", type=int, default=7, help="keep jobs that finished more recently")
     tidy.add_argument("--apply", action="store_true", help="remove them (default only lists)")
     tidy.add_argument("--copies", type=int, metavar="HOURS",
-                      help="only look at Oracle copies, last used this long ago (oracle-job.sh runs this)")
+                      help="only look at the agents' private copies, last used this long ago (isolated.sh runs this)")
     gc = sub.add_parser("gc")
     gc.add_argument("--days", type=int, default=30)
     gc.add_argument("--archive", type=Path, help="apply after writing this fresh backup")

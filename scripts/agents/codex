@@ -1,0 +1,6 @@
+# How to run Codex, which picks its own session ID. See agents/claude for the variables.
+job=(codex exec --json --sandbox workspace-write --color never "${model[@]}" -)
+chat=(codex "${model[@]}" ${prompt:+"$prompt"})
+# Without an ID, the last conversation in this folder is the one.
+if [[ ${ORC_RESUME:-0} == 1 ]]; then chat=(codex resume "${model[@]}" "${session:---last}"); fi
+credentials=.codex/auth.json login="codex login --device-auth"

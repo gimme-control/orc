@@ -69,13 +69,25 @@ void check_name(const string &project) {
   if (!theirs.code && theirs.out.find(first_commit()) == string::npos)
     fail("name taken: " + project);
 }
+// A job with its history, which the coordinator sends as JSON inside a field.
+string nested(Row job) {
+  string history;
+  for (const string part : {"thread", "runs", "events"})
+    if (auto found = job.extract(part))
+      history += "," + quote(part) + ":" + found.mapped();
+  const auto own = json(job);
+  return own.substr(0, own.size() - 1) + history + "}";
+}
+// On the server every project has its own database.
+void at_home(const string &project) {
+  if (env("ORC_HOME").empty() && fs::is_directory(project_home(project)))
+    home = project_home(project);
+}
 } // namespace
 
 int run(Args input) {
   if (!input.empty() && input.front() == "_pane")
     return pane(input);
-  if (!input.empty() && input.front() == "_oracle")
-    return oracle(input);
   Options o(input);
   bool machine = o.flag("--json");
   error_context().raw = machine;
@@ -92,9 +104,9 @@ int run(Args input) {
   help = short_help(o) || help;
   auto &failure = error_context();
   failure.op = op;
-  // The protocol, agents and the plugin use the longer names on the right.
+  // What the coordinator calls them.
   static const std::map<string, string> words{
-      {"run", "assign"}, {"log", "list"}, {"output", "logs"}, {"close", "resolve"}};
+      {"run", "assign"}, {"log", "list"}, {"watch", "logs"}, {"close", "resolve"}};
   if (op == "help") {
     const bool all = o.flag("--all");
     print_help(std::cout, st, o.args.empty() ? "" : o.args.front(), all);
@@ -133,9 +145,7 @@ int run(Args input) {
     return 0;
   }
   if (agent)
-    require(op == "thread" || op == "memo" || op == "reply" || op == "block" || op == "show" ||
-                op == "list" || op == "inbox",
-            "agent access denied");
+    require(op == "memo" || op == "reply" || op == "block" || op == "show" || op == "list", "agent access denied");
   if (op == "serve") {
     if (!c.project.empty())
       project_name(c.project);
@@ -148,13 +158,12 @@ int run(Args input) {
     }
     require(w.empty() || !c.project.empty(), "restricted serve needs --project");
     o.done();
-    // On the server every project has its own database.
-    if (!c.project.empty() && env("ORC_HOME").empty() && fs::is_directory(project_home(c.project)))
-      home = project_home(c.project);
+    if (!c.project.empty())
+      at_home(c.project);
     serve(w, c.project);
     return 0;
   }
-  const bool laptop = op == "init" && o.flag("--laptop");
+  const bool here = op == "init" && o.flag("--here");
   if (op == "init") {
     require(!exec({"git", "rev-parse", "--show-toplevel"}).code, "not a Git repository");
     require(!exec({"git", "rev-parse", "--verify", "HEAD"}).code, "no commit yet");
@@ -214,6 +223,8 @@ int run(Args input) {
     require(bool(std::getline(file, host)), "cannot read pinned coordinator");
     c.host = name(host);
   }
+  if (c.host.empty() && !agent)
+    at_home(c.project);
   const string coordinator = c.host.empty() ? "local" : c.host;
   View view;
   view.op = op;
@@ -222,34 +233,19 @@ int run(Args input) {
   view.agent = agent;
   view.home = home_view;
   view.client = &c;
-  if (op == "context") {
-    o.done();
-    Row info{{"project", c.project}, {"coordinator", coordinator}};
-    if (machine)
-      std::cout << json(Rows{info}) << "\n";
-    else
-      render(std::cout, st, view, Rows{info});
-    return 0;
-  }
   if (op == "worker") {
     worker(c, o);
     return 0;
   }
-  const bool history = op == "list" || op == "inbox" || op == "thread";
+  const bool history = op == "list";
   const auto bound = history ? o.get("--limit") : "";
   int limit = bound.empty() ? 0 : number(bound, 1, 10000);
   // A terminal shows a screenful by default. Scripts and --json still get everything.
-  if (!machine && st.tty && bound.empty() && (op == "list" || op == "inbox")) {
-    view.shown = op == "list" ? 20 : 15;
+  if (!machine && st.tty && bound.empty() && history) {
+    view.shown = 20;
     limit = view.shown + 1;
   }
-  const bool newest = op == "thread" && limit;
   view.prompt = op == "show" && o.flag("--prompt");
-  const bool raw = op == "logs" && o.flag("--raw");
-  const bool follow_long = op == "logs" && o.flag("--follow");
-  const bool follow_short = op == "logs" && o.flag("-f");
-  const bool follow = follow_long || follow_short;
-  Rows messages;
   Row p;
   auto body = [&]() {
     if (o.cmd.empty())
@@ -260,28 +256,25 @@ int run(Args input) {
     return v;
   };
   if (submit) {
-    p["agent"] = o.get("--agent", op == "chat" ? "claude" : "default");
+    p["agent"] = o.get("--agent", "default");
     p["model"] = o.get("--model");
     p["machine"] = o.get("--machine");
     p["request_id"] = o.get("--request-id");
     p["tags"] = o.get("--requires");
     p["private"] = o.flag("--private") ? "1" : "0";
     const auto base = o.get("--base", "HEAD");
-    if (op != "chat")
-      p["prompt"] = body();
+    p["prompt"] = op == "chat" && o.args.empty() && o.cmd.empty() ? "" : body();
     const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
     require(!found.code, "invalid base: " + base);
     p["base"] = found.out.substr(0, found.out.find('\n'));
     if (!machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
       view.note = "Your changes that are not committed are not part of this job.";
-  } else if (op == "inbox")
-    p["all"] = o.flag("--all") ? "1" : "0";
-  else if (op == "init") {
+  } else if (op == "init") {
     auto root = git(".", {"rev-parse", "--show-toplevel"});
     require(fs::weakly_canonical(home) != root &&
                 !fs::weakly_canonical(home).string().starts_with(root + "/"),
             "ORC_HOME inside repository");
-  } else if (op != "list" && op != "workers" && op != "status" && op != "doctor" && op != "capabilities") {
+  } else if (op != "list" && op != "workers" && op != "status" && op != "doctor") {
     bool target = op == "show" && !o.args.empty();
     if (op == "reply" && !agent)
       p["request_id"] = o.get("--request-id");
@@ -291,14 +284,15 @@ int run(Args input) {
       p["id"] = o.pop();
       failure.id = p["id"];
     }
+    if (op == "show")
+      p["full"] = "1";
     if (op == "logs") {
       p["run"] = o.get("--run");
       p["tail"] = o.get("--tail");
       p["after"] = "0";
       failure.run = p["run"];
     }
-    if (op == "send" || op == "memo" || op == "reply" || op == "block" || op == "resume" ||
-        op == "resolve")
+    if (op == "memo" || op == "reply" || op == "block" || op == "resolve")
       p["body"] = op == "resolve" && o.args.empty() && o.cmd.empty() ? "Closed" : body();
   }
   o.done();
@@ -349,7 +343,7 @@ int run(Args input) {
   if (op == "chat" && !machine) {
     const auto created = c.ask("chat", p).at(0);
     const auto id = to_string(number(created.at("id")));
-    std::cout << "Chat " << id << ". Reconnect with orc attach " << id << ". Detach with Ctrl-b d.\n";
+    std::cout << "Chat " << id << ". Leave with Ctrl-b d, return with orc attach " << id << ".\n";
     if (created.contains("warning"))
       std::cout << "Chat queued. No worker started yet.\n";
     if (!view.note.empty())
@@ -360,84 +354,45 @@ int run(Args input) {
     p = {{"id", id}};
     op = "attach";
   }
-  if (op == "attach") {
-    auto task = c.ask("show", p).at(0);
-    if (task["policy"] == "chat") {
-      if (task["status"] == "queued" && st.tty)
-        std::cout << "Waiting for a worker..." << std::endl;
-      // A polling worker may be asleep. Bound the wait if all slots are busy.
-      for (int i = 0; task["status"] == "queued" && i < 20; ++i) {
-        std::this_thread::sleep_for(i < 4 ? 250ms : 1s);
-        task = c.ask("show", p).at(0);
-      }
-      require(task["status"] != "queued", "chat queued, check orc workers and retry orc attach " + p["id"]);
-    }
-    return attach(c, task, yes, false);
-  }
-  if (op == "watch") {
-    // A live terminal, read-only. Other jobs have only their log to watch.
-    const auto task = c.ask("show", p).at(0);
-    if (task.at("run_status") == "running" && task.at("interactive") == "1")
-      return attach(c, task, false, true);
-  }
-  if (follow || op == "watch") {
-    require(!machine, "--follow cannot be combined with --json");
-    require(p["tail"].empty(), "--follow prints the whole output, so leave out --tail");
-    follow_logs(c, st, p, raw || !st.tty);
+  if (op == "attach")
+    return attach(c, c.ask("show", p).at(0), yes);
+  if (op == "logs" && !machine && p["tail"].empty()) {
+    const auto task = c.ask("show", {{"id", p["id"]}}).at(0);
+    if (task.at("run_status") == "running" && task.at("interactive") == "1" && p["run"].empty())
+      return join(c, task, true);
+    require(task.at("policy") != "chat", "a chat has no log");
+    follow_logs(c, st, p);
     return 0;
   }
   // Logs on a terminal are cleaned. Piped logs stay byte for byte.
-  const bool readable = op == "logs" && !machine && !raw && st.tty;
+  const bool readable = op == "logs" && !machine && st.tty;
   string log;
   Rows shown;
   int count = 0;
   while (true) {
     const int batch = limit ? std::min(12, limit - count) : 12;
     p["skip"] = to_string(count); // legacy coordinators still understand offsets
-    if (history) {
+    if (history)
       p["limit"] = to_string(batch);
-      if (newest)
-        p["newest"] = "1";
-    }
     auto rows = c.ask(op, p);
     if (!reply.empty()) {
       rows.at(0)["reply"] = reply;
       rows.at(0)["from"] = from;
     }
-    if (newest && !c.host.empty() && !rows.empty())
-      require(rows.front().contains("_newest"), "upgrade coordinator for latest thread reads");
     if (history && rows.size() > size_t(batch))
       rows.resize(batch);
-    if (history && !rows.empty()) {
+    if (history && !rows.empty())
       p["cursor"] = rows.back().at("id");
-      if (op == "inbox")
-        p["priority"] = rows.back().at("status");
-    }
-    if (newest) {
-      for (auto &row : rows) {
-        row.erase("_newest");
-        messages.push_back(std::move(row));
-      }
-      if (rows.size() == size_t(batch) && int(messages.size()) < limit) {
-        count = int(messages.size());
-        continue;
-      }
-      std::reverse(messages.begin(), messages.end());
-      rows = std::move(messages);
-      count = 0;
-    }
-    if (op == "status" || op == "doctor" || op == "capabilities") {
+    if (op == "status" || op == "doctor") {
       auto &info = rows.at(0);
       info["coordinator"] = coordinator;
       info["client_revision"] = ORC_REVISION;
       info["build_match"] = info.at("revision") == ORC_REVISION ? "yes" : "no";
-      if (op != "capabilities") {
-        for (int skip = 0;; skip += 12) {
-          auto page = c.ask("workers", {{"skip", to_string(skip)}});
-          rows.insert(rows.end(), page.begin(), page.end());
-          if (page.size() < 12)
-            break;
-        }
+      for (int skip = 0;; skip += 12) {
+        auto page = c.ask("workers", {{"skip", to_string(skip)}});
+        rows.insert(rows.end(), page.begin(), page.end());
+        if (page.size() < 12)
+          break;
       }
     }
     // Agent callers must not return success while waiting for the worker to observe the block.
@@ -445,9 +400,9 @@ int run(Args input) {
       auto grace = std::chrono::steady_clock::now();
       for (;;) {
         std::this_thread::sleep_for(200ms);
-        string state;
+        Row now;
         try {
-          state = c.ask("show").at(0).at("status");
+          now = c.ask("show", {{"full", "1"}}).at(0);
         } catch (const Offline &) {
           // The question is saved. After an outage the worker reports in first.
           grace = std::chrono::steady_clock::now() + 60s;
@@ -459,9 +414,13 @@ int run(Args input) {
           std::this_thread::sleep_for(1s);
           continue;
         }
-        if (state == "running")
+        if (now.at("status") == "running") {
+          for (const auto &message : parse_rows(now.at("thread")))
+            if (message.at("sender") == "human/resume")
+              rows.at(0)["answer"] = message.at("body");
           break;
-        require(state == "blocked", "assignment interrupted before approval");
+        }
+        require(now.at("status") == "blocked", "assignment interrupted before approval");
       }
     }
     if (op == "init") {
@@ -488,14 +447,14 @@ int run(Args input) {
       require(bool(file), "cannot persist checkout");
       fs::rename(tmp, registry / (c.project + ".json"));
       // Never touch services for a database that is not the usual one.
-      if (env("ORC_HOME").empty() && (c.host.empty() || laptop))
+      if (env("ORC_HOME").empty() && (c.host.empty() || here))
         view.shown = work_here(c.project, c.host) ? 1 : 2;
     }
     if (machine && !count)
       std::cout << "[";
     for (auto &r : rows) {
       if (machine)
-        std::cout << (count ? "," : "") << json(r);
+        std::cout << (count ? "," : "") << (op == "show" ? nested(r) : json(r));
       else if (op == "logs") {
         auto bytes = decode(r.at("chunk"));
         std::cout << (readable ? plain_lines(log, bytes) : bytes);
@@ -503,7 +462,7 @@ int run(Args input) {
         shown.push_back(r);
       ++count;
     }
-    if (newest || (limit && count >= limit) || op == "status" || op == "doctor" || rows.size() < (op == "logs" ? 32u : 12u))
+    if ((limit && count >= limit) || op == "status" || op == "doctor" || rows.size() < (op == "logs" ? 32u : 12u))
       break;
     if (op == "logs") {
       p["after"] = rows.back()["id"];
@@ -525,7 +484,6 @@ int run(Args input) {
     view.more = true;
     shown.resize(size_t(view.shown));
   }
-  view.all = p["all"] == "1";
   view.request = p;
   render(std::cout, st, view, shown);
   return 0;

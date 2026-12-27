@@ -3,6 +3,7 @@
 # With a source folder it builds and installs that version first.
 set -euo pipefail
 umask 077
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/common.sh"
 source=${1:-}
 die() { echo "$*" >&2; exit 1; }
 sudo -n true 2>/dev/null || die "Your user on the server needs sudo without a password."
@@ -39,13 +40,11 @@ sudo -n install -d -m 700 -o orc-agent -g orc-agent "$agents" "$agents/jobs"
 chmod o-rwx "$HOME"
 mkdir -p "$HOME/.local/state/orc/capacity"
 
-found=0
-sign_in() { # AGENT FILE COMMAND
-  command -v "$1" >/dev/null || return 0
-  found=1
-  sudo -n test -s "$agents/$2" ||
-    echo "Sign in $1 on the server once:  ssh -t @SERVER@ sudo -iu orc-agent $3"
-}
-sign_in claude .claude/.credentials.json "claude auth login"
-sign_in codex .codex/auth.json "codex login --device-auth"
-(( found )) || echo "Install claude or codex on the server for all users, for example in /usr/local/bin."
+found=$(PATH=/usr/local/bin:/usr/bin:/bin installed_agents)
+for agent in ${found//,/ }; do
+  prompt='' session='' model=() isolated=1 credentials='' login=''
+  source "$(agent_file "$agent")"
+  [[ -z $credentials ]] || sudo -n test -s "$agents/$credentials" ||
+    echo "Sign in $agent on the server once:  ssh -t @SERVER@ sudo -iu orc-agent $login"
+done
+[[ -n $found ]] || echo "Install an agent on the server for all users, for example in /usr/local/bin. Orc knows: $(cd "$scripts/agents" && echo *)"

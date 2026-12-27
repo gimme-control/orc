@@ -45,7 +45,7 @@ def measure(real):
             t.env.update(PATH=folder + ":" + t.env["PATH"], BENCH_BIN=Orc)
             opts = ["--connect", "node", "--name", "node", "--mailbox", "mail"]
             for size in (1, 16):
-                n = t.orc("assign", "bytes")[0]["id"]
+                n = t.orc("run", "bytes")[0]["id"]
                 (d / "counts").write_text("")
                 payload = bytes(range(256)) * (4096 * size)
                 start = time.perf_counter()
@@ -67,7 +67,7 @@ def measure(real):
                 elapsed = time.perf_counter() - start
                 assert t.show(n)["status"] == "completed"
                 assert (
-                    subprocess.check_output([Orc, "logs", n], cwd=t.repo, env=t.env)
+                    subprocess.check_output([Orc, "watch", n], cwd=t.repo, env=t.env)
                     == payload
                 )
                 lines = (d / "counts").read_text().splitlines()
@@ -90,7 +90,7 @@ def measure(real):
                     flush=True,
                 )
             for mode in ([], opts):
-                n = t.orc("assign", "pause")[0]["id"]
+                n = t.orc("run", "pause")[0]["id"]
                 w = t.start_worker(
                     "import time,os;open('pid','w').write(str(os.getpid()));time.sleep(40)",
                     *mode,
@@ -107,7 +107,7 @@ def measure(real):
                     t.home / "runs" / t.show(n)["session"] / "work" / "pid"
                 ).read_text()
                 durations = []
-                for op, paused in (("block", True), ("resume", False)):
+                for op, paused in (("block", True), ("reply", False)):
                     start = time.monotonic()
                     t.orc(op, n, "measure")
                     while (

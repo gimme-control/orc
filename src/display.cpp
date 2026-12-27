@@ -411,6 +411,20 @@ std::vector<string> format_text(const string &raw, int width, const Style &st) {
   return out;
 }
 
+const std::vector<Col> job_columns{{"ID", true, 0, false, 8},      {"STATUS", false, 0, false, 10},
+                                   {"AGENT", false, 2, false, 12}, {"MACHINE", false, 3, false, 16},
+                                   {"AGE", false, 1, false, 10},   {"TITLE", false, 0, true, 0}};
+TRow job_line(const Row &r, const string &title) {
+  TRow t;
+  t.cells = {{clean(get(r, "id"), false), ""},
+             {clean(get(r, "status"), false), status_sgr(get(r, "status"))},
+             {clean(get(r, "agent"), false), ""},
+             {clean(machine_of(r), false), ""},
+             {ago(get(r, "created"), now_seconds()), "2"},
+             {title, ""}};
+  return t;
+}
+
 void render_list(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
   if (rows.empty()) {
     out << "No jobs yet in " << clean(v.project, false) << ".\n";
@@ -418,32 +432,10 @@ void render_list(std::ostream &out, const Style &st, const View &v, const Rows &
       out << paint(st, "2", "Start one: orc run \"describe the task\"") << '\n';
     return;
   }
-  const long now = now_seconds();
-  bool projects = false;
-  for (const auto &r : rows)
-    projects = projects || get(r, "project") != v.project;
-  std::vector<Col> cols{{"ID", true, 0, false, 8}};
-  if (projects)
-    cols.push_back({"PROJECT", false, 0, false, 16});
-  cols.push_back({"STATUS", false, 0, false, 10});
-  cols.push_back({"AGENT", false, 2, false, 12});
-  cols.push_back({"MACHINE", false, 3, false, 16});
-  cols.push_back({"AGE", false, 1, false, 10});
-  cols.push_back({"TITLE", false, 0, true, 0});
   std::vector<TRow> lines;
-  for (const auto &r : rows) {
-    TRow t;
-    t.cells.push_back({clean(get(r, "id"), false), ""});
-    if (projects)
-      t.cells.push_back({clean(get(r, "project"), false), ""});
-    t.cells.push_back({clean(get(r, "status"), false), status_sgr(get(r, "status"))});
-    t.cells.push_back({clean(get(r, "agent"), false), ""});
-    t.cells.push_back({clean(machine_of(r), false), ""});
-    t.cells.push_back({ago(get(r, "created"), now), "2"});
-    t.cells.push_back({title_of(get(r, "prompt"), st.unicode), ""});
-    lines.push_back(std::move(t));
-  }
-  table(out, st, cols, lines);
+  for (const auto &r : rows)
+    lines.push_back(job_line(r, title_of(get(r, "prompt"), st.unicode)));
+  table(out, st, job_columns, lines);
   if (st.tty) {
     if (v.more)
       out << paint(st, "2", "Showing the newest " + to_string(rows.size()) + ". More: orc log --limit 100")
@@ -452,97 +444,92 @@ void render_list(std::ostream &out, const Style &st, const View &v, const Rows &
   }
 }
 
-void render_inbox(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
-  if (rows.empty()) {
-    out << "Your inbox is empty.\n";
-    if (st.tty)
-      out << paint(st, "2", "Recent jobs: orc log") << '\n';
-    return;
-  }
-  const long now = now_seconds();
-  bool projects = v.all;
-  std::vector<Col> cols{{"ID", true, 0, false, 8}};
-  if (projects)
-    cols.push_back({"PROJECT", false, 0, false, 16});
-  cols.push_back({"STATUS", false, 0, false, 10});
-  cols.push_back({"AGE", false, 2, false, 10});
-  cols.push_back({"TITLE", false, 3, false, 28});
-  cols.push_back({"MEMO", false, 0, true, 0});
-  cols.push_back({"READ IT", false, 1, false, 34});
-  std::vector<TRow> lines;
-  string section;
-  bool needs = false;
-  for (const auto &r : rows) {
-    const string &s = get(r, "status");
-    string want = s == "blocked" ? "Waiting for your answer" : s == "review" ? "Ready for review" : "Recent";
-    needs = needs || s == "blocked" || s == "review";
-    if (want != section) {
-      lines.push_back({want, {}});
-      section = want;
-    }
-    TRow t;
-    const string id = clean(get(r, "id"), false);
-    const string project = clean(get(r, "project"), false);
-    t.cells.push_back({id, ""});
-    if (projects)
-      t.cells.push_back({project, ""});
-    t.cells.push_back({clean(s, false), status_sgr(s)});
-    t.cells.push_back({ago(get(r, "created"), now), "2"});
-    t.cells.push_back({title_of(get(r, "prompt"), st.unicode), ""});
-    t.cells.push_back({first_line(get(r, "memo")), ""});
-    t.cells.push_back({"orc show " + id + (project != v.project ? " --project " + project : ""), "2"});
-    lines.push_back(std::move(t));
-  }
-  if (!needs)
-    out << "Nothing needs you right now.\n\n";
-  table(out, st, cols, lines);
-  if (st.tty && v.more)
-    out << '\n'
-        << paint(st, "2", "Showing " + to_string(rows.size()) + ". More: orc inbox --limit 50") << '\n';
-}
-
 std::vector<std::pair<string, string>> next_steps(const Row &t) {
   const string id = get(t, "id"), status = get(t, "status");
-  const bool live = get(t, "run_status") == "running";
+  const bool live = get(t, "run_status") == "running", chat = get(t, "policy") == "chat";
   std::vector<std::pair<string, string>> s;
   if (status == "queued") {
     s.push_back({"orc workers", "check that a machine can take it"});
     s.push_back({"orc stop " + id, "cancel it"});
-  } else if (status == "running") {
-    s.push_back({"orc watch " + id, "watch it live"});
-    if (get(t, "interactive") == "1")
-      s.push_back({"orc attach " + id, "join its terminal"});
-    else if (reopens(t))
-      s.push_back({"orc attach " + id, "stop it and take over the conversation"});
-    s.push_back({"orc stop " + id, "stop it"});
   } else if (status == "blocked" && live) {
     s.push_back({"orc reply " + id + " \"answer\"", "answer and let it continue"});
     s.push_back({"orc stop " + id, "stop it instead"});
-  } else if (status == "blocked") {
-    s.push_back({"orc retry " + id, "start a new attempt"});
-  } else if (status == "review") {
-    s.push_back({"orc diff " + id, "read its changes"});
-    s.push_back({"orc merge " + id, "merge them into your branch"});
-    s.push_back({"orc output " + id, "see what it did"});
-    s.push_back({"orc reply " + id + " \"text\"", "ask for more, in a new job"});
-    if (reopens(t))
-      s.push_back({"orc attach " + id, "reopen the conversation"});
-    s.push_back({"orc close " + id, "finish without merging"});
-    s.push_back({"orc retry " + id, "run it again"});
-  } else if (status == "completed") {
-    s.push_back({"orc thread " + id, "read the conversation"});
-    s.push_back({"orc output " + id, "see its output"});
-    s.push_back({"orc retry " + id, "run it again"});
-  } else if (status == "stopping") {
+  } else if (status == "running") {
+    s.push_back({"orc watch " + id, "watch it live"});
+    s.push_back({"orc attach " + id, get(t, "interactive") == "1" ? "join its terminal" : "stop it and take over the conversation"});
+    s.push_back({"orc stop " + id, chat ? "end its agent and save its files" : "stop it"});
+  } else if (status == "stopping")
     s.push_back({"orc show " + id, "check again in a few seconds"});
-  } else {
-    s.push_back({"orc output " + id, "see why it ended"});
-    if (reopens(t))
-      s.push_back({"orc attach " + id, "reopen the conversation and save its files"});
-    s.push_back({"orc runs " + id, "every attempt"});
-    s.push_back({"orc retry " + id, "try again"});
+  else {
+    if (status == "review" || (chat && !get(t, "branch").empty())) {
+      s.push_back({"orc diff " + id, "read its changes"});
+      s.push_back({"orc merge " + id, "merge them into your branch"});
+    }
+    if (!chat && !get(t, "run").empty())
+      s.push_back({"orc watch " + id, "read what it did"});
+    if (chat || !get(t, "run").empty())
+      s.push_back({"orc attach " + id, "go on with the conversation"});
+    if (!chat) {
+      s.push_back({"orc reply " + id + " \"text\"", "ask for more, in a new job"});
+      s.push_back({"orc retry " + id, "run it again"});
+    }
+    if (status != "completed" && status != "stopped")
+      s.push_back({"orc close " + id, status == "review" ? "finish without merging" : "put it away"});
   }
   return s;
+}
+
+void section(std::ostream &out, const Style &st, const string &heading) { out << '\n' << paint(st, "1", heading) << '\n'; }
+
+void render_messages(std::ostream &out, const Style &st, const Rows &rows, bool agent, int width) {
+  const long now = now_seconds();
+  bool first = true;
+  for (const auto &r : rows) {
+    const string &sender = get(r, "sender");
+    string who = agent ? "human" : "you";
+    if (sender.starts_with("run-"))
+      who = "agent";
+    out << (first ? "" : "\n") << "  " << who << paint(st, "2", "  " + ago(get(r, "created"), now)) << '\n';
+    for (const auto &l : format_text(get(r, "body"), width - 4, st))
+      out << (l.empty() ? "" : "    " + l) << '\n';
+    first = false;
+  }
+}
+
+void render_runs(std::ostream &out, const Style &st, const Rows &rows) {
+  const long now = now_seconds();
+  std::vector<Col> cols{{"RUN", true, 0, false, 8},      {"STATUS", false, 0, false, 10},
+                        {"MACHINE", false, 3, false, 20}, {"STARTED", false, 2, false, 12},
+                        {"TOOK", false, 1, false, 12},    {"RESULT", false, 0, true, 0}};
+  std::vector<TRow> lines;
+  for (const auto &r : rows) {
+    const long started = to_long(get(r, "started")), finished = to_long(get(r, "finished"));
+    string took;
+    if (started > 0 && finished > 0)
+      took = span(finished - started);
+    else if (started > 0 && get(r, "status") == "running")
+      took = span(now - started) + " so far";
+    TRow t;
+    t.cells = {{clean(get(r, "id"), false), ""},
+               {clean(get(r, "status"), false), status_sgr(get(r, "status"))},
+               {clean(get(r, "worker"), false), ""},
+               {ago(get(r, "started"), now), "2"},
+               {took, ""},
+               {short_hashes(first_line(get(r, "detail")), st), ""}};
+    lines.push_back(std::move(t));
+  }
+  table(out, st, cols, lines, true, 2);
+}
+
+void render_events(std::ostream &out, const Style &st, const Rows &rows) {
+  const long now = now_seconds();
+  std::vector<TRow> lines;
+  for (const auto &r : rows) {
+    TRow t;
+    t.cells = {{ago(get(r, "created"), now), "2"}, {clean(get(r, "kind"), false), status_sgr(get(r, "kind"))}};
+    lines.push_back(std::move(t));
+  }
+  table(out, st, {{"WHEN", false, 0, false, 14}, {"EVENT", false, 0, true, 0}}, lines, false, 2);
 }
 
 void render_show(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
@@ -552,26 +539,16 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
   const long now = now_seconds();
   const string id = clean(get(t, "id"), false), status = get(t, "status");
   const int width = std::min(st.width, 100);
+  auto part = [&](const char *key) { return get(t, key).empty() ? Rows{} : parse_rows(get(t, key)); };
+  auto thread = part("thread");
+  const auto runs = part("runs"), events = part("events");
   Row run;
-  if (v.client && !v.agent && !get(t, "run").empty()) {
-    try {
-      for (int skip = 0; skip < 1200; skip += 12) {
-        auto page = v.client->ask("runs", {{"id", get(t, "id")}, {"run", get(t, "run")},
-                                           {"skip", to_string(skip)}});
-        for (const auto &r : page)
-          if (get(r, "id") == get(t, "run"))
-            run = r;
-        // Older coordinators ignore the run filter and still need paging.
-        if (!run.empty() || page.size() < 12)
-          break;
-      }
-    } catch (const std::exception &) {
-      // An older coordinator or a restricted caller: show what we have.
-    }
-  }
+  for (const auto &r : runs)
+    if (get(r, "id") == get(t, "run"))
+      run = r;
   string head = headline(get(t, "prompt"));
   if (head.empty())
-    head = "(empty prompt)";
+    head = "Chat";
   const string label = "#" + id + "  ";
   auto lines = wrap(head, std::max(20, width - int(label.size())));
   for (size_t i = 0; i < lines.size() && i < 3; ++i) {
@@ -592,6 +569,8 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
     state += live ? ", waiting for your answer" : ", but its run has ended";
   else if (status == "review")
     state += ", waiting for your review";
+  else if (status == "idle")
+    state += ", a chat you can open again";
   field("Status", state, status_sgr(status));
   field("Agent", clean(get(t, "agent"), false), "");
   field("Model", clean(get(t, "model"), false), "");
@@ -616,14 +595,26 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
   if (result != first_line(get(t, "memo")))
     field("Result", short_hashes(result, st), "");
   if (!get(t, "memo").empty()) {
-    out << '\n' << paint(st, "1", status == "blocked" ? "Question" : "Memo") << '\n';
+    section(out, st, status == "blocked" ? "Question" : "Report");
     for (const auto &l : format_text(get(t, "memo"), width - 2, st))
       out << (l.empty() ? "" : "  " + l) << '\n';
-  } else if (status == "queued" || status == "running")
-    out << '\n' << paint(st, "2", "No memo yet.") << '\n';
+  } else if ((status == "queued" || status == "running") && get(t, "policy") != "chat")
+    out << '\n' << paint(st, "2", "No report yet.") << '\n';
+  // The report is also a message. Say it once.
+  if (auto same = std::find_if(thread.rbegin(), thread.rend(), [&](const Row &r) { return get(r, "body") == get(t, "memo"); });
+      same != thread.rend())
+    thread.erase(std::next(same).base());
+  if (!thread.empty()) {
+    section(out, st, "Messages");
+    render_messages(out, st, thread, v.agent, width);
+  }
+  if (runs.size() > 1 || (st.verbose && !runs.empty())) {
+    section(out, st, "Runs");
+    render_runs(out, st, runs);
+  }
   const bool long_prompt = nonblank_lines(get(t, "prompt")) > 1 || lines.size() > 3;
   if (v.prompt) {
-    out << '\n' << paint(st, "1", "Prompt") << '\n';
+    section(out, st, "Prompt");
     for (const auto &l : wrap(clean(get(t, "prompt"), true), width - 2))
       out << (l.empty() ? "" : "  " + l) << '\n';
   }
@@ -631,7 +622,7 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
     auto steps = next_steps(t);
     if (!v.prompt && long_prompt)
       steps.push_back({"orc show " + id + " --prompt", "read the whole prompt"});
-    out << '\n' << paint(st, "1", "Next") << '\n';
+    section(out, st, "Next");
     int cw = 0;
     for (const auto &s : steps)
       cw = std::max(cw, text_width(s.first));
@@ -644,38 +635,18 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
     }
   }
   if (st.verbose) {
-    out << '\n' << paint(st, "1", "Details") << '\n';
+    if (!events.empty()) {
+      section(out, st, "Events");
+      render_events(out, st, events);
+    }
+    section(out, st, "Details");
     for (const auto &[k, val] : t)
-      if (!val.empty() && k != "prompt" && k != "memo")
-        out << "  " << pad(clean(k, false), 14) << fit(clean(val, false), std::max(10, st.width - 16), st.unicode) << '\n';
+      if (!val.empty() && k != "prompt" && k != "memo" && k != "thread" && k != "runs" && k != "events")
+        out << "  " << pad(clean(k, false), 16) << fit(clean(val, false), std::max(10, st.width - 18), st.unicode) << '\n';
     for (const auto &[k, val] : run)
       if (!val.empty() && k != "detail")
-        out << "  " << pad("run." + clean(k, false), 14) << fit(clean(val, false), std::max(10, st.width - 16), st.unicode)
+        out << "  " << pad("run." + clean(k, false), 16) << fit(clean(val, false), std::max(10, st.width - 18), st.unicode)
             << '\n';
-  }
-}
-
-void render_thread(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
-  if (rows.empty()) {
-    out << "No messages yet.\n";
-    return;
-  }
-  const long now = now_seconds();
-  const int width = std::min(st.width, 100);
-  bool first = true;
-  for (const auto &r : rows) {
-    const string &sender = get(r, "sender");
-    string who = clean(sender, false);
-    if (sender == "human")
-      who = v.agent ? "human" : "you";
-    else if (sender == "human/resume")
-      who = v.agent ? "human, resuming" : "you, resuming";
-    else if (sender.starts_with("run-"))
-      who = "agent (run " + clean(sender.substr(4), false) + ")";
-    out << (first ? "" : "\n") << paint(st, "1", who) << paint(st, "2", "  " + ago(get(r, "created"), now)) << '\n';
-    for (const auto &l : format_text(get(r, "body"), width - 2, st))
-      out << (l.empty() ? "" : "  " + l) << '\n';
-    first = false;
   }
 }
 
@@ -715,84 +686,11 @@ void render_workers(std::ostream &out, const Style &st, const View &v, const Row
   workers_table(out, st, rows, true, 0);
 }
 
-void render_runs(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
-  if (rows.empty()) {
-    out << "Job " << clean(get(v.request, "id"), false) << " has not run yet.\n";
-    return;
-  }
-  const long now = now_seconds();
-  std::vector<Col> cols{{"RUN", true, 0, false, 8},      {"STATUS", false, 0, false, 10},
-                        {"MACHINE", false, 3, false, 20}, {"STARTED", false, 2, false, 12},
-                        {"TOOK", false, 1, false, 12},    {"RESULT", false, 0, true, 0}};
-  if (st.verbose) {
-    cols.push_back({"BRANCH", false, 5, false, 64});
-    cols.push_back({"BASE", false, 4, false, 12});
-  }
-  std::vector<TRow> lines;
-  for (const auto &r : rows) {
-    const long started = to_long(get(r, "started")), finished = to_long(get(r, "finished"));
-    string took;
-    if (started > 0 && finished > 0)
-      took = span(finished - started);
-    else if (started > 0 && get(r, "status") == "running")
-      took = span(now - started) + " so far";
-    TRow t;
-    t.cells = {{clean(get(r, "id"), false), ""},
-               {clean(get(r, "status"), false), status_sgr(get(r, "status"))},
-               {clean(get(r, "worker"), false), ""},
-               {ago(get(r, "started"), now), "2"},
-               {took, ""},
-               {short_hashes(first_line(get(r, "detail")), st), ""}};
-    if (st.verbose) {
-      t.cells.push_back({clean(get(r, "branch"), false), ""});
-      t.cells.push_back({clean(get(r, "actual_base").substr(0, 12), false), "2"});
-    }
-    lines.push_back(std::move(t));
-  }
-  table(out, st, cols, lines);
-}
-
-void render_events(std::ostream &out, const Style &st, const Rows &rows) {
-  if (rows.empty()) {
-    out << "No events.\n";
-    return;
-  }
-  const long now = now_seconds();
-  std::vector<Col> cols{{"WHEN", false, 0, false, 14}, {"EVENT", false, 0, true, 0}, {"RUN", true, 1, false, 8}};
-  std::vector<TRow> lines;
-  for (const auto &r : rows) {
-    string kind = get(r, "kind");
-    if (kind.starts_with("base ") && !st.verbose)
-      kind = "base commit updated";
-    TRow t;
-    t.cells = {{ago(get(r, "created"), now), "2"},
-               {clean(kind, false), status_sgr(kind)},
-               {clean(get(r, "run"), false), ""}};
-    lines.push_back(std::move(t));
-  }
-  table(out, st, cols, lines);
-}
-
-void render_pairs(std::ostream &out, const Style &st, const Rows &rows) {
-  for (const auto &r : rows) {
-    size_t w = 0;
-    for (const auto &[k, val] : r)
-      if (!val.empty())
-        w = std::max(w, k.size());
-    for (const auto &[k, val] : r) {
-      if (val.empty() || (!st.verbose && (k == "revision" || k == "client_revision")))
-        continue;
-      out << paint(st, "2", pad(clean(k, false), int(w))) << "  " << clean(val, false) << '\n';
-    }
-  }
-}
-
 void render_status(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
   if (rows.empty())
     return;
   const Row &info = rows.front();
   const Rows workers(rows.begin() + 1, rows.end());
-  const long now = now_seconds();
   const bool doctor = v.op == "doctor";
   const string dot = st.unicode ? " · " : " - ";
   auto count = [&](const string &s) { return to_long(get(info, ("tasks_" + s).c_str()), 0); };
@@ -896,7 +794,8 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
         out << "  " << paint(st, "2", pad(k, 10)) << val << '\n';
   } else {
     std::vector<TRow> lines;
-    auto add = [&](const string &heading, long total, const Rows &from, auto pick, const string &more) {
+    const long most = std::max(5, st.height / 3);
+    auto add = [&](const string &heading, long total, const Rows &from, auto pick) {
       if (total <= 0)
         return;
       lines.push_back({heading + " (" + to_string(total) + ")", {}});
@@ -904,42 +803,31 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
       for (const auto &r : from) {
         if (!pick(r))
           continue;
-        if (listed == 5)
+        if (listed == most)
           break;
         ++listed;
-        string title = title_of(get(r, "prompt"), st.unicode);
-        if (get(r, "status") == "blocked" && !get(r, "memo").empty())
-          title = first_line(get(r, "memo"));
-        TRow t;
-        t.cells = {{clean(get(r, "id"), false), ""},
-                   {clean(get(r, "status"), false), status_sgr(get(r, "status"))},
-                   {clean(get(r, "agent"), false), ""},
-                   {clean(machine_of(r), false), ""},
-                   {ago(get(r, "created"), now), "2"},
-                   {title, ""}};
-        lines.push_back(std::move(t));
+        // What it asks or reports says more than what it was told.
+        const string &memo = get(r, "memo");
+        const bool said = !memo.empty() && memo != get(r, "detail");
+        lines.push_back(job_line(r, said ? first_line(memo) : title_of(get(r, "prompt"), st.unicode)));
       }
       if (total > listed) {
         TRow t;
         t.cells = {{"", ""}, {"", ""}, {"", ""}, {"", ""}, {"", ""},
-                   {"+" + to_string(total - listed) + " more: " + more, "2"}};
+                   {"+" + to_string(total - listed) + " more: orc log", "2"}};
         lines.push_back(std::move(t));
       }
     };
     add("Needs you", count("blocked") + count("review"), inbox,
-        [](const Row &r) { return get(r, "status") == "blocked" || get(r, "status") == "review"; }, "orc inbox");
+        [](const Row &) { return true; });
     add("Running", count("running") + count("stopping"), recent,
-        [](const Row &r) { return get(r, "status") == "running" || get(r, "status") == "stopping"; }, "orc log");
-    add("Waiting", queued, recent, [](const Row &r) { return get(r, "status") == "queued"; }, "orc log");
+        [](const Row &r) { return get(r, "status") == "running" || get(r, "status") == "stopping"; });
+    add("Waiting", queued, recent, [](const Row &r) { return get(r, "status") == "queued"; });
     out << '\n';
     if (lines.empty())
       out << "Nothing is running, waiting or needs you.\n";
-    else {
-      const std::vector<Col> cols{{"ID", true, 0, false, 8},       {"STATUS", false, 0, false, 10},
-                                  {"AGENT", false, 2, false, 12},  {"MACHINE", false, 3, false, 16},
-                                  {"AGE", false, 1, false, 10},    {"TITLE", false, 0, true, 0}};
-      table(out, st, cols, lines, false, 2);
-    }
+    else
+      table(out, st, job_columns, lines, false, 2);
   }
   if (!workers.empty()) {
     out << '\n' << paint(st, "1", "Machines") << '\n';
@@ -947,11 +835,11 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
   }
   if (!doctor) {
     std::vector<string> done;
-    for (const string s : {"completed", "failed", "stopped", "lost"})
+    for (const string s : {"idle", "completed", "failed", "stopped", "lost"})
       if (count(s) > 0)
         done.push_back(to_string(count(s)) + " " + s);
     if (!done.empty())
-      out << '\n' << paint(st, "2", "Finished: " + join(done, ", ")) << '\n';
+      out << '\n' << paint(st, "2", "Not running: " + join(done, ", ")) << '\n';
   }
   if (st.verbose) {
     out << '\n' << paint(st, "1", "Details") << '\n';
@@ -962,9 +850,9 @@ void render_status(std::ostream &out, const Style &st, const View &v, const Rows
   if (v.home) {
     out << '\n' << paint(st, "1", "Common commands") << '\n';
     const std::pair<const char *, const char *> common[] = {
-        {"orc run \"PROMPT\"", "start a job"},  {"orc inbox", "reports from agents"},
-        {"orc log", "all jobs"},               {"orc show ID", "read one job"},
-        {"orc diff ID", "what it changed"},          {"orc merge ID", "take its changes"}};
+        {"orc run \"PROMPT\"", "start a job"}, {"orc chat", "talk to an agent"},
+        {"orc log", "all jobs"},              {"orc show ID", "read one job"},
+        {"orc diff ID", "what it changed"},   {"orc merge ID", "take its changes"}};
     for (const auto &[cmd, why] : common)
       out << "  " << pad(cmd, 22) << paint(st, "2", why) << '\n';
   }
@@ -990,7 +878,7 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
       out << "  " << paint(st, "33", v.note) << '\n';
     warn();
     if (st.tty)
-      out << paint(st, "2", "Follow it: orc show " + n + "  or  orc output " + n + " --follow") << '\n';
+      out << paint(st, "2", "Follow it: orc watch " + n) << '\n';
   } else if (op == "retry") {
     out << "Job " << id << " is queued again.\n";
     warn();
@@ -1002,14 +890,13 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
         << (v.note.empty() ? "It is not waiting for an answer, so the agent is not told." : clean(v.note, false)) << '\n';
   else if (op == "resume")
     out << "Job " << id << " continues with your answer.\n";
-  else if (op == "resolve")
-  {
-    out << (get(first, "status") == "stopping" ? "Stopping chat " : "Closed job ") << id << ".\n";
+  else if (op == "resolve") {
+    out << "Closed job " << id << ".\n";
     if (!v.note.empty())
       out << clean(v.note, false) << ".\n";
   }
   else if (op == "block")
-    out << (v.agent ? string("The human answered. Read it with: \"$ORC_BIN\" thread\n")
+    out << (v.agent ? "The human answered:\n" + clean(get(first, "answer"), true) + "\n"
                     : "Paused job " + id + ". Continue it with: orc reply " + id + " \"answer\"\n");
   else if (op == "memo")
     out << "Memo saved" << (id.empty() ? "" : " on job " + id) << ".\n";
@@ -1018,15 +905,14 @@ void render_ack(std::ostream &out, const Style &st, const View &v, const Rows &r
   else if (op == "init") {
     const bool here = v.coordinator == "local";
     out << "Project " << clean(v.project, false) << " is ready. Its jobs run on "
-        << (here ? "this computer" : clean(v.coordinator, false)) << (!here && v.shown == 1 ? " and this computer" : "")
+        << (here ? "this computer" : clean(v.coordinator, false)) << (!here && v.shown == 1 ? " and on this computer" : "")
         << ".\n";
     if (v.shown == 2)
       out << "Nothing runs jobs on this computer yet. Start a worker yourself, for example:\n"
-          << "  orc worker --agent claude -- claude -p --permission-mode acceptEdits '{prompt}'\n";
+          << "  orc worker -- PROGRAM '{prompt}'\n";
     if (st.tty)
       out << paint(st, "2", "Next: orc run \"describe the task\"") << '\n';
-  } else
-    render_pairs(out, st, rows);
+  }
 }
 
 struct Hint {
@@ -1056,8 +942,8 @@ Hint explain(const string &m, const ErrorContext &e) {
     return {"Job " + id + " not found in project " + project + ".", "orc log"};
   if (has("run not found")) {
     if (!e.run.empty())
-      return {"Job " + id + " has no run " + clean(e.run, false) + ".", "orc runs " + id};
-    return {"Job " + id + " has not started yet, so it has no output.", "orc output " + id + " --follow"};
+      return {"Job " + id + " has no run " + clean(e.run, false) + ".", "orc show " + id};
+    return {"Job " + id + " has not started yet, so it has no output.", "orc watch " + id};
   }
   if (m == "job has no branch")
     return {"Job " + id + " has not started, so it has no changes yet.", "orc show " + id};
@@ -1085,12 +971,16 @@ Hint explain(const string &m, const ErrorContext &e) {
   if (has("name taken: "))
     return {"Another repository already uses the name " + clean(m.substr(m.find(": ") + 2), false) + ".",
             "orc init OTHER-NAME"};
-  if (has("open in orc attach"))
-    return {"Job " + id + " is open in orc attach. Leave that session first.", "orc show " + id};
-  if (m == "no live run")
-    return {"Job " + id + " has no live run to join.", "orc output " + id};
-  if (m == "headless run")
-    return {"Job " + id + " runs without a terminal, so there is nothing to attach to.", "orc output " + id + " --follow"};
+  if (m == "never ran")
+    return {"Job " + id + " never ran, so there is no conversation to open.", "orc retry " + id};
+  if (m == "a chat is not retried")
+    return {"Chat " + id + " goes on where it was when you open it.", "orc attach " + id};
+  if (m == "a chat has no log")
+    return {"Chat " + id + " is not running, so there is nothing to watch.", "orc attach " + id};
+  if (m == "still running")
+    return {"Chat " + id + " is still running, so its latest work is not saved yet.", "orc stop " + id + ", then merge again"};
+  if (m == "already closed")
+    return {"Chat " + id + " is already closed.", "orc attach " + id + "   (opens it again)"};
   if (m == "not running")
     return {"Job " + id + " is not running, so it cannot be paused.", "orc show " + id};
   if (has("resume or stop before replacing"))
@@ -1128,8 +1018,6 @@ Hint explain(const string &m, const ErrorContext &e) {
     return {"Cannot read this folder's Orc settings.", "run orc inside the Git checkout, or pass --project NAME"};
   if (has("unknown operation"))
     return {"The server does not understand '" + op + "'. It may run an older orc.", "orc doctor"};
-  if (has("upgrade coordinator"))
-    return {capitalize(clean(m, false)), "run orc login again"};
   return {capitalize(clean(m, false)), ""};
 }
 
@@ -1421,7 +1309,7 @@ string first_line(const string &text) {
 string title_of(const string &prompt, bool unicode) {
   string line = headline(prompt);
   if (line.empty())
-    return "(empty prompt)";
+    return "Chat"; // only a chat can start without a task
   if (nonblank_lines(prompt) > 1)
     line += unicode ? " …" : " ...";
   return line;
@@ -1474,63 +1362,57 @@ const std::vector<Command> &commands() {
        "On its own it shows the server. Without one, jobs run on this computer.",
        "orc login ubuntu@192.0.2.1"},
       {"init", "Set up", "[NAME]", "Use orc in this Git repository, once per project",
-       "orc init [NAME] [--laptop] [--local]",
+       "orc init [NAME] [--here] [--local]",
        "NAME is the folder's name unless you give one.\n"
-       "  --laptop   run jobs on this computer too, not only on the server\n"
-       "  --local    do not use the server",
+       "  --here    run jobs on this computer too, not only on the server\n"
+       "  --local   do not use the server",
        "orc init"},
-      {"chat", "Start", "", "Open a persistent agent terminal",
-       "orc chat [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--request-id KEY]",
-       "Starts on a worker with --chats. Detach with Ctrl-b d, return with orc attach ID.\n"
-       "Exit the agent to save work normally. orc close ID interrupts a live chat. --json only queues.",
-       "orc chat --agent claude --model opus --machine laptop"},
+      {"chat", "Start", "[MESSAGE]", "Talk to an agent, in its own worktree and branch",
+       "orc chat [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--request-id KEY] [MESSAGE]",
+       "It stays until you close it. Leave with Ctrl-b d and return with orc attach ID, from any computer\n"
+       "that uses the same server. An agent nobody talks to ends after an hour. The conversation stays.",
+       "orc chat \"How does the parser work?\""},
       {"run", "Start", "PROMPT", "Give an agent a job, in its own worktree and branch",
        "orc run [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT]\n"
        "        [--requires TAG,TAG] [--request-id KEY] [--private] PROMPT",
        "Uncommitted changes are not included. Put a prompt that starts with a dash after --.\n"
-       "  --agent NAME       claude, codex, opencode or any agent a worker offers\n"
-       "  --model NAME       a model by the agent's own name for it, for example opus.\n"
+       "  --agent NAME       an agent that a worker offers, see orc workers\n"
+       "  --model NAME       a model by the agent's own name for it.\n"
        "                     Without it the agent picks its default\n"
-       "  --machine NAME     run on that machine, for example oracle or laptop\n"
+       "  --machine NAME     run on that machine, see orc workers\n"
        "  --base COMMIT      start from another commit or branch, not your current one\n"
        "  --requires TAGS    every tag must match the worker, for example gpu,cuda\n"
        "  --request-id KEY   repeat a lost submission safely with the same key\n"
        "  --private          hide the job from other jobs' mailboxes",
-       "orc run --agent claude \"Add tests for the parser\""},
-      {"stop", "Start", "ID", "Stop a queued or running job", "orc stop ID", "", "orc stop 12"},
+       "orc run \"Add tests for the parser\""},
+      {"stop", "Start", "ID", "Stop a queued or running job", "orc stop ID",
+       "A chat only loses its running agent. Its files are saved and it stays open.", "orc stop 12"},
       {"retry", "Start", "ID", "Run a finished, failed or stopped job again", "orc retry ID",
-       "Starts a new attempt with the same prompt, base policy and thread. It can use model usage again.",
+       "Starts over with the same prompt. It can use model usage again.",
        "orc retry 12"},
       {"status", "Look", "", "What needs you, what is running, free machines", "orc status [--verbose]",
        "Running orc on its own in a project shows the same summary.", "orc status"},
-      {"inbox", "Look", "[--limit N]", "Reports from agents, what needs you first", "orc inbox [--limit N] [--all]",
-       "Blocked questions come first, then jobs ready for review, then recent memos.\n"
-       "  --all   every project in this database",
-       "orc inbox"},
       {"log", "Look", "[--limit N]", "All jobs, newest first", "orc log [--limit N]",
        "A terminal shows the newest 20. Piped output and --json list every job unless --limit is given.",
        "orc log --limit 50"},
-      {"show", "Look", "ID", "Read one job: its report and what to do next", "orc show ID [--prompt] [--verbose]",
+      {"show", "Look", "ID", "Read one job: its report, messages and runs", "orc show ID [--prompt] [--verbose]",
        "  --prompt    print the whole prompt\n"
-       "  --verbose   include sessions, commits and internal fields",
+       "  --verbose   include events, sessions, commits and internal fields",
        "orc show 12"},
       {"diff", "Look", "ID", "What the job changed", "orc diff ID [--stat]",
        "Compares the job's branch with the commit it started from. Gets the branch from the server if needed.\n"
        "  --stat   only the files and how much changed",
        "orc diff 12"},
-      {"output", "Look", "ID", "What the agent printed", "orc output ID [--follow] [--raw] [--run RUN] [--tail BYTES]",
+      {"watch", "Look", "ID", "What the agent says and does, from the start, then live",
+       "orc watch ID [--run RUN] [--tail BYTES]",
+       "Prints everything so far and goes on until the job ends. Ctrl-C only stops watching.\n"
        "Piped output is the exact bytes. A terminal gets them without control sequences.\n"
-       "  --follow, -f   keep printing until the run ends\n"
-       "  --raw          exact bytes, including terminal control sequences\n"
-       "  --run RUN      an earlier attempt, see orc runs ID\n"
-       "  --tail BYTES   only the last BYTES bytes, 1 to 1048576",
-       "orc output 12 --follow"},
-      {"watch", "Look", "ID", "Watch an agent live without touching it", "orc watch ID",
-       "Follows what the agent says and runs.", "orc watch 12"},
-      {"attach", "Look", "ID", "Take over an agent's conversation", "orc attach ID [--yes]",
-       "Stops the run if it is still going, reopens its conversation with its files and saves your\n"
-       "changes to the job's branch when you leave. Works the same on the server and on this computer.\n"
-       "Chats open live. Leave it running with Ctrl-b then d.\n"
+       "  --run RUN      an earlier run, see orc show ID\n"
+       "  --tail BYTES   only the last BYTES bytes so far, 1 to 1048576",
+       "orc watch 12"},
+      {"attach", "Look", "ID", "Open a chat, or take over a job's conversation", "orc attach ID [--yes]",
+       "A job that is still working is stopped first. Its conversation goes on with its files, and\n"
+       "your changes are saved to its branch when you leave the agent. Ctrl-b d leaves it running.\n"
        "  --yes   stop a running job without asking",
        "orc attach 12"},
       {"reply", "Decide", "ID TEXT", "Answer an agent, or go on with a job that has ended",
@@ -1545,49 +1427,41 @@ const std::vector<Command> &commands() {
        "It does not push.",
        "orc merge 12"},
       {"close", "Decide", "ID [TEXT]", "Finish with a job without merging it", "orc close ID [TEXT]",
-       "The branch stays, and for review TEXT is saved. Clears a failed or lost job from the inbox too.\n"
-       "For a live chat this interrupts the agent.", "orc close 12 \"Solved differently\""},
-      {"thread", "More", "ID", "Messages between you and a job", "orc thread ID [--limit N]",
-       "With --limit, the newest N messages, oldest first.", "orc thread 12"},
-      {"runs", "More", "ID", "Every attempt of a job", "orc runs ID [--verbose]",
-       "--verbose adds each attempt's branch and commit.", "orc runs 12"},
-      {"events", "More", "ID", "State changes of a job", "orc events ID", "", "orc events 12"},
+       "The branch stays, and TEXT is saved with the job. Puts a failed or lost job away too.\n"
+       "Closing a chat ends its agent and saves its files.", "orc close 12 \"Solved differently\""},
       {"block", "More", "ID TEXT", "Pause a running job with a note", "orc block ID TEXT",
        "Inside a job, orc block TEXT asks the human and waits for orc reply.",
        "orc block 12 \"Hold off on the database change\""},
       {"workers", "More", "", "Machines, free slots and last heartbeat", "orc workers [--verbose]", "",
        "orc workers"},
-      {"doctor", "More", "", "Check database, disk and build compatibility", "orc doctor [--verbose]", "",
+      {"doctor", "More", "", "Which project and server this is, and whether they are healthy",
+       "orc doctor [--verbose]", "Checks the database, backup, disk and version. --verbose adds what the server supports.",
        "orc doctor"},
-      {"context", "More", "", "Which project and server this folder uses", "orc context",
-       "Works offline.", "orc context"},
       {"version", "More", "", "Version of this orc", "orc version [--verbose]", "", "orc version"},
-      {"capabilities", "More", "", "What the server supports", "orc capabilities", "", "orc capabilities"},
       {"worker", "Services", "-- PROGRAM", "Run jobs on this machine, usually as a service",
        "orc worker [--name NAME] [--agent NAMES] [--tags TAGS] [--concurrency N] [--once]\n"
-       "          [--chats] [--host SSH_ALIAS] [--drain] [--push] [--timeout SECONDS]\n"
+       "          [--chats] [--join] [--host SSH_ALIAS] [--drain] [--push] [--timeout SECONDS]\n"
        "          [--log-bytes N] [--machine-slots N] [--gpu-slots N]\n"
-       "          [--connect USER@SERVER] [--auto-merge --check PROGRAM] -- PROGRAM ARGS...",
+       "          [--connect USER@SERVER] [--save COMMAND] [--auto-merge --check PROGRAM]\n"
+       "          -- PROGRAM ARGS...",
        "An argument that is exactly {prompt} becomes the job's prompt.\n"
-       "  --chats   accept persistent chats too. The program must support ORC_CHAT=1.",
-       "orc worker --name laptop --agent sim -- python3 experiment.py {prompt}"},
+       "  --chats   open sessions for a person too. The program must support ORC_CHAT and ORC_RESUME.\n"
+       "  --join    only register what this machine offers\n"
+       "  --save    a shell command that brings files back to the worktree after each session",
+       "orc worker --name desk --agent sim -- python3 experiment.py {prompt}"},
       {"serve", "Services", "", "Server end of an SSH connection",
        "orc serve [--worker NAME | --mailbox] [--project NAME]",
        "orc uses it over SSH. Reads one JSON request per line.", "orc serve --mailbox --project my-app"},
-      {"memo", "Inside a job", "TEXT", "Save this job's current summary for the human", "orc memo [ID] TEXT",
-       "The memo is what the human reads in orc inbox and orc show.", "\"$ORC_BIN\" memo \"Done: tests pass\""},
+      {"memo", "Inside a job", "TEXT", "Save this job's report for the human", "orc memo [ID] TEXT",
+       "The human reads it in orc status and orc show, and it goes into the commit.",
+       "\"$ORC_BIN\" memo \"Done: tests pass\""},
   };
   return list;
 }
 
 const Command *find_command(const string &word) {
-  // Names the protocol and older scripts use. They work, but help shows one name each.
-  static const std::map<string, string> older{{"assign", "run"},  {"list", "log"},     {"logs", "output"},
-                                              {"send", "reply"},  {"resume", "reply"}, {"resolve", "close"}};
-  const auto it = older.find(word);
-  const string &name = it == older.end() ? word : it->second;
   for (const auto &c : commands())
-    if (name == c.name)
+    if (word == c.name)
       return &c;
   return nullptr;
 }
@@ -1673,26 +1547,12 @@ void render(std::ostream &out, const Style &st, const View &v, const Rows &rows)
   const string &op = v.op;
   if (op == "list")
     render_list(out, st, v, rows);
-  else if (op == "inbox")
-    render_inbox(out, st, v, rows);
   else if (op == "show")
     render_show(out, st, v, rows);
-  else if (op == "thread")
-    render_thread(out, st, v, rows);
   else if (op == "status" || op == "doctor")
     render_status(out, st, v, rows);
   else if (op == "workers")
     render_workers(out, st, v, rows);
-  else if (op == "runs")
-    render_runs(out, st, v, rows);
-  else if (op == "events")
-    render_events(out, st, rows);
-  else if (op == "context") {
-    const Row info = rows.empty() ? Row{} : rows.front();
-    out << paint(st, "2", "Project      ") << clean(get(info, "project"), false) << '\n'
-        << paint(st, "2", "Server       ") << (get(info, "coordinator") == "local" ? "this computer" : clean(get(info, "coordinator"), false)) << '\n';
-  } else if (op == "capabilities")
-    render_pairs(out, st, rows);
   else
     render_ack(out, st, v, rows);
 }
@@ -1728,8 +1588,9 @@ string plain_lines(string &rest, std::string_view bytes) {
   return out;
 }
 
-void follow_logs(const Client &c, const Style &st, Row p, bool raw) {
+void follow_logs(const Client &c, const Style &st, Row p) {
   const string id = p.at("id");
+  const bool raw = !st.tty;
   const bool pinned = !p["run"].empty();
   bool told = false;
   for (;;) {

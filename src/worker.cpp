@@ -14,39 +14,23 @@ namespace {
 using Clock = std::chrono::steady_clock;
 std::atomic_bool quitting = false;
 std::mutex integration;
+// A job script can leave a file called hold: until when its agent cannot work, in Unix time,
+// and why. The coordinator starts no other job for that agent before, see cooling() in store.cpp.
+string held(const fs::path &hold) {
+  std::ifstream file(hold);
+  std::time_t until = 0;
+  string why;
+  if (!(file >> until >> std::ws) || !std::getline(file, why))
+    return {};
+  until = std::min(until, std::time(nullptr) + 8 * 86400) + 59; // shown in whole minutes
+  std::tm utc{};
+  gmtime_r(&until, &utc);
+  char text[20];
+  std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &utc);
+  return string(", held until ") + text + " UTC: " + why;
+}
 // All polling processes sharing ORC_HOME compete for these local reservations.
 // The kernel drops a reservation on exit, including an unclean shutdown.
-// Why the agent's provider refused, from the end of a failed job's log. The coordinator
-// holds that agent's queue on these words, see cooling() in store.cpp. A job script can
-// leave the time at which a usage limit ends in the file LIMIT.
-string refusal(const string &tail, const string &agent, const fs::path &limit) {
-  auto has = [&](const string &text) { return tail.find(text) != string::npos; };
-  auto line = [&](const string &start, const string &word) {
-    std::istringstream lines(tail);
-    for (string text; std::getline(lines, text);)
-      if (text.starts_with(start) && text.find(word) != string::npos && text.size() < 300)
-        return text;
-    return string();
-  };
-  if (const auto said = line("You've hit your ", "limit"); !said.empty()) {
-    const auto now = std::time(nullptr);
-    std::time_t until = 0;
-    std::ifstream(limit) >> until;
-    until = until > now ? std::min(until, now + 8 * 86400) : now + 3600;
-    std::tm utc{};
-    gmtime_r(&until, &utc);
-    char text[20];
-    std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &utc);
-    return string(": provider usage limit, held until ") + text + " UTC: " + said;
-  }
-  if (has("429 Too Many Requests") || has("rate_limit_exceeded"))
-    return ": provider rate limit, wait before retry";
-  if (has("401 Unauthorized") || has("invalid_api_key") || !line("Not logged in", "/login").empty() ||
-      !line("Login expired", "/login").empty())
-    return ": provider authentication failed, run " +
-           (agent.starts_with("claude") ? "claude auth" : agent == "opencode" ? "opencode auth" : agent) + " login";
-  return {};
-}
 struct Reservation {
   int fd = -1;
   ~Reservation() { if (fd >= 0) close(fd); }
@@ -113,9 +97,10 @@ struct Config {
   Client client;
   Row claim;
   Args cmd, check;
+  string save;
   string mailbox, target;
   bool merge, push;
-  int timeout, log_limit;
+  int timeout, log_limit, idle;
 };
 
 // Drain excess output instead of closing the stream and killing the job
@@ -215,7 +200,7 @@ string status_name(Outcome s) {
 struct Attempt {
   const Config &cfg;
   Row job;
-  const bool chat;
+  const bool open; // in a terminal, for a person
   Client lease;
   fs::path dir, tree, log;
   std::atomic_bool cancelled = false;
@@ -226,11 +211,12 @@ struct Attempt {
   std::atomic_bool timed_out = false, replaced = false, offline = false;
   // Bytes from offset that were sent without seeing an answer.
   size_t offset = 0, unanswered = 0;
-  string memo;
+  bool collected = false;
+  string memo, start; // the commit it goes on from
   Outcome state = Outcome::Failed;
   string detail;
   Attempt(const Config &c, Row row)
-      : cfg(c), job(std::move(row)), chat(job["policy"] == "chat"), lease(c.client),
+      : cfg(c), job(std::move(row)), open(job["interactive"] == "1"), lease(c.client),
         dir(home / "runs" / job.at("session")), tree(dir / "work"), log(dir / "output") {
     lease.token = job.at("token");
     lease.worker = c.claim.at("worker");
@@ -244,8 +230,8 @@ struct Attempt {
   }
   string beat(Row data = {}) {
     auto status = lease.ask("beat", std::move(data)).at(0).at("status");
-    if (status == "stopping")
-      cancelled = true;
+    if (status != "running" && status != "blocked")
+      cancelled = true; // stopped, or closed
     return status;
   }
   void upload(bool drain = true) {
@@ -319,7 +305,7 @@ struct Attempt {
     if (pause != blocked && !stop()) {
       if (child)
         child->pause(pause);
-      if (chat) {
+      if (open) {
         if (pause)
           require(bool(std::ofstream(dir / "paused")), "cannot pause terminal");
         else
@@ -343,7 +329,7 @@ struct Attempt {
     return false;
   }
   int command(Args args, bool tty, fs::path output) {
-    Capture capture(output, chat ? 0 : cfg.log_limit);
+    Capture capture(output, open ? 0 : cfg.log_limit);
     int rc = supervise_command(args, tty, output, capture);
     capture.finish();
     capture.check();
@@ -354,13 +340,14 @@ struct Attempt {
                      {"ORC_HOME", home},
                      {"ORC_ID", job["id"]},
                      {"ORC_AGENT", job["agent"]},
-                     {"ORC_CHAT", chat ? "1" : "0"},
+                     {"ORC_CHAT", open ? "1" : "0"},
+                     {"ORC_RESUME", again() ? "1" : "0"},
                      {"ORC_MODEL", job["model"]},
                      {"ORC_BRANCH", job["branch"]},
                      {"ORC_PROJECT", lease.project},
                      {"ORC_MAIL", job["mail"]},
                      {"ORC_CONNECT", cfg.mailbox},
-                     {"ORC_PROMPT", chat ? "" : job["prompt"]},
+                     {"ORC_PROMPT", prompt()},
                      {"ORC_RUN", job["run"]}};
 
     string label = job["session"];
@@ -372,23 +359,22 @@ struct Attempt {
           std::lock_guard lock(run.control);
           run.child.reset();
         }
-        if (label.empty()) {
-          // On Oracle, oracle-job.sh needs its own helper to outlive this and stop the agent.
-          if (on_laptop(run.lease.worker))
-            end_leftovers(run.job["mail"]);
-          return;
-        }
         try {
-          // Let the pane supervisor reap even a stopped foreground job.
-          std::ofstream(run.dir / "stop").put('1');
-          for (int i = 0; i < 50 && !fs::exists(run.dir / "done"); ++i)
-            std::this_thread::sleep_for(10ms);
-          exec(tmux(label, {"kill-server"}));
+          if (!label.empty()) {
+            // Let the pane supervisor reap even a stopped foreground job.
+            std::ofstream(run.dir / "stop").put('1');
+            for (int i = 0; i < 50 && !fs::exists(run.dir / "done"); ++i)
+              std::this_thread::sleep_for(10ms);
+            exec(tmux(label, {"kill-server"}));
+            fs::remove(run.dir / "ready");
+          }
+          end_leftovers(run.job["mail"]);
         } catch (...) {
         }
       }
     } session{*this, {}};
-    if (chat && tty) {
+    if (tty) {
+      exec(tmux(label, {"kill-server"})); // of a worker that was killed
       std::ofstream file(dir / "argv", std::ios::binary);
       for (auto &a : args)
         file << a << '\0';
@@ -426,64 +412,80 @@ struct Attempt {
       }
       if (Clock::now() >= next) {
         stream(false);
-        if (tty && checked(tmux(label, {"display-message", "-p", "#{pane_dead}"})) == "1" && !fs::exists(dir / "done"))
-          fail("terminal disappeared");
-        next = Clock::now() + (chat ? 5s : 1s);
+        if (tty) {
+          std::istringstream now(checked(tmux(label, {"display-message", "-p", "#{pane_dead} #{session_attached} #{window_activity}"})));
+          int dead = 0, people = 0;
+          std::time_t active = 0;
+          now >> dead >> people >> active;
+          require(!dead || fs::exists(dir / "done"), "terminal disappeared");
+          // Nobody is here and the agent does nothing. Free its memory, the conversation stays.
+          if (cfg.idle && !people && std::time(nullptr) - active >= cfg.idle)
+            return 0;
+        }
+        next = Clock::now() + (tty ? 5s : 1s);
       }
       std::this_thread::sleep_for(delay);
       delay = std::min(delay * 2, 100ms);
     }
     return 130;
   }
-  void execute() {
+  // A run that is opened again goes on. It must not start on its task once more.
+  bool again() { return !job["current"].empty(); }
+  string prompt() { return again() ? "" : job["prompt"]; }
+  void checkout() {
+    if (again()) {
+      if (!fs::exists(tree / ".git")) // its files were cleaned up
+        git(".", {"worktree", "add", "-q", "-f", tree, job["branch"]});
+      return;
+    }
     if (cfg.push && exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code)
       git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", job.at("base")});
     require(!exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code,
             "missing base " + job["base"] + ", fetch on worker before retry");
     git(".", {"worktree", "add", "-q", "-b", job["branch"], tree, job["base"]});
-    auto g = [&](Args a) { return git(tree, a); };
-    auto clean = [&](fs::path path) {
-      return git(path, {"status", "--porcelain", "--untracked-files=all"}).empty();
-    };
     require(clean(tree), "new worktree dirty");
+  }
+  static bool clean(const fs::path &path) {
+    return git(path, {"status", "--porcelain", "--untracked-files=all"}).empty();
+  }
+  // Some agents work on a copy elsewhere. --save brings their files back, however they ended.
+  void collect() {
+    if (cfg.save.empty() || collected)
+      return;
+    const auto said = dir / "save";
+    require(!Process({"sh", "-c", cfg.save}, tree, {}, said).wait(cancel_git), "cannot save the agent's files, see " + said.string());
+    collected = true;
+  }
+  void execute() {
+    checkout();
+    auto g = [&](Args a) { return git(tree, a); };
+    start = g({"rev-parse", "HEAD"});
     if (!ready(true))
       return;
     auto args = cfg.cmd;
-    // The known agents all take --model. Other programs read ORC_MODEL.
-    const string program = fs::path(args.front()).filename();
-    if (!job["model"].empty() && (program == "claude" || program == "codex" || program == "opencode")) {
-      auto at = std::find_if(args.begin(), args.end(), [](const string &a) {
-        return a == "--" || a == "{prompt}" || a == "--prompt={prompt}";
-      });
-      args.insert(at, {"--model", job["model"]});
-    }
     for (auto &a : args)
       if (a == "{prompt}")
-        a = chat ? "" : job["prompt"];
+        a = prompt();
       else if (a == "--prompt={prompt}")
-        a = "--prompt=" + (chat ? "" : job["prompt"]);
-    int rc = command(args, chat, log);
-    if (chat && rc == 130)
-      rc = 0; // Ctrl-C is a usual way to leave a chat
+        a = "--prompt=" + prompt();
+    int rc = command(args, open, log);
+    if (open && rc == 130)
+      rc = 0; // Ctrl-C is a usual way to leave a terminal
     stream(true);
     detail = "exit " + to_string(rc);
     if (rc || stop()) {
-      if (rc && !stop()) {
-        std::ifstream output(log, std::ios::binary);
-        if (output) {
-          auto size = fs::file_size(log);
-          output.seekg(size > 8192 ? size - 8192 : 0);
-          detail += refusal(string(std::istreambuf_iterator<char>(output), {}), job["agent"], dir / "limit");
-        }
-      }
+      if (!stop())
+        detail += held(dir / "hold");
       return;
     }
     if (!ready())
       return;
     detail = "prepare commit";
-    commit_work(tree, job["branch"], "Orc assignment " + job["id"]);
+    collect();
+    // An agent that committed its work itself still gets its report into Git.
+    commit_work(tree, job["branch"], message(), false, !open && g({"rev-parse", "HEAD"}) != start);
     auto candidate = g({"rev-parse", "HEAD"});
-    if (candidate == job["base"]) {
+    if (candidate == start) {
       detail = "exit 0";
       state = Outcome::Completed;
       return;
@@ -496,7 +498,7 @@ struct Attempt {
       detail = push_work(tree, job["branch"], candidate) ? "pushed " + job["branch"] + " for review"
                                                          : "push failed, changes retained for review";
     }
-    if (chat || !cfg.merge || !ready())
+    if (open || !cfg.merge || !ready())
       return;
     require(!cfg.check.empty(), "no check configured");
     require(clean(tree), "dirty candidate");
@@ -523,7 +525,7 @@ struct Attempt {
     std::jthread timer([&](std::stop_token token) {
       std::mutex mutex;
       std::unique_lock lock(mutex);
-      std::condition_variable_any().wait_for(lock, token, 20s, [] { return false; });
+      std::condition_variable_any().wait_for(lock, token, cfg.save.empty() ? 20s : 50s, [] { return false; });
       expired = !token.stop_requested();
     });
     struct Guard {
@@ -532,9 +534,13 @@ struct Attempt {
     } guard;
     cancel_git = &expired;
     try {
-      commit_work(tree, job["branch"], "Orc assignment " + job["id"] + " " + why + ", INCOMPLETE work", true);
-      if (git(tree, {"rev-parse", "HEAD"}) != job["base"]) {
-        detail += ", INCOMPLETE work committed to " + job["branch"];
+      collect();
+      commit_work(tree, job["branch"], message(open ? "" : why + ", INCOMPLETE work"), true);
+      const auto now = git(tree, {"rev-parse", "HEAD"});
+      if (open && state == Outcome::Stopped)
+        state = now == start ? Outcome::Completed : Outcome::Review; // a person left it like this
+      if (now != job["base"]) {
+        detail += (open ? ", work committed to " : ", INCOMPLETE work committed to ") + job["branch"];
         if (cfg.push && !push_work(tree, job["branch"], "HEAD"))
           detail += ", push failed";
       }
@@ -542,22 +548,50 @@ struct Attempt {
       detail += string(", work NOT committed and left in the worktree: ") + e.what();
     }
   }
+  // What the agent reported goes into the commit, so that the reason stays with the code.
+  string message(const string &why = {}) {
+    string said;
+    if (std::ifstream file(dir / "memo", std::ios::binary); file && !open)
+      said = shortened({std::istreambuf_iterator<char>(file), {}});
+    if (!open && !offline)
+      try {
+        if (auto text = wrote(); !text.empty())
+          said = text;
+      } catch (const std::exception &) {
+        // The commit matters more. The report still arrives with the result.
+      }
+    std::istringstream lines(job["prompt"]);
+    string title;
+    while (title.find_first_not_of("# \t\r") == string::npos && std::getline(lines, title))
+      ;
+    title.erase(0, std::min(title.size(), title.find_first_not_of("# \t")));
+    if (title.size() > 72) {
+      size_t end = 69;
+      while ((title[end] & 0xC0) == 0x80) // not inside a character
+        --end;
+      title = title.substr(0, end) + "...";
+    }
+    if (title.empty())
+      title = (job["policy"] == "chat" ? "Chat " : "Job ") + job["id"];
+    return title + (why.empty() ? "" : " (" + why + ")") + "\n\n" + said + "\n\nOrc: " + lease.project + "/" + job["id"];
+  }
+  string wrote() { return lease.ask("beat", {{"report", "1"}}).at(0).at("memo"); }
+  static string shortened(string text) {
+    if (size_t end = 60000; text.size() > end) {
+      while (end && (text[end] & 0xC0) == 0x80) // not inside a character
+        --end;
+      text = text.substr(0, end) + "\n[Orc: message truncated]";
+    }
+    return text;
+  }
   // The agent's last message becomes the memo, word for word, unless it wrote one.
   void report() {
     if (memo.find_first_not_of(" \t\r\n") == string::npos)
       return;
-    auto body = memo;
-    if (body.size() > 60000) {
-      size_t end = 60000;
-      while (end && (body[end] & 0xC0) == 0x80)
-        --end;
-      body = body.substr(0, end) + "\n[Orc: message truncated]";
-    }
     try {
       std::ofstream(dir / "memo", std::ios::binary) << memo;
-      Client mail{cfg.mailbox, lease.project, job["mail"], {}};
-      if (mail.ask("show").at(0).at("memo").empty())
-        mail.ask("memo", {{"body", body}});
+      if (wrote().empty())
+        Client{cfg.mailbox, lease.project, job["mail"], {}}.ask("memo", {{"body", shortened(memo)}});
     } catch (const Offline &) {
       throw;
     } catch (const std::exception &e) {
@@ -566,7 +600,17 @@ struct Attempt {
   }
   void run() {
     fs::create_directories(dir);
-    const int timeout = chat ? 0 : cfg.timeout;
+    // An earlier attempt that lost its coordinator may still be ending here. maintenance.py locks it too.
+    Reservation mine{::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    for (int i = 0; flock(mine.fd, LOCK_EX | LOCK_NB); ++i) {
+      require(i < 300, "the files of this run are in use");
+      std::this_thread::sleep_for(100ms);
+    }
+    for (auto old : {"argv", "done", "hold", "paused", "ready", "result", "stop"})
+      fs::remove(dir / old);
+    if (open && fs::exists(log)) // of the job that is opened, and already sent
+      offset = fs::file_size(log);
+    const int timeout = open ? 0 : cfg.timeout;
     const auto deadline = Clock::now() + std::chrono::seconds(timeout);
     std::jthread monitor([&](std::stop_token token) {
       std::mutex mutex;
@@ -619,7 +663,7 @@ struct Attempt {
       preserve(status_name(state));
     detail += " on " + lease.worker + " in " + dir.string();
     if (std::ifstream left(dir / "memo", std::ios::binary); left && !replaced)
-      memo.assign(std::istreambuf_iterator<char>(left), {}); // from laptop-job.sh
+      memo.assign(std::istreambuf_iterator<char>(left), {}); // from the job script
     if (!lease.host.empty() && !replaced)
       keep();
     deliver(status_name(state), true);
@@ -715,7 +759,7 @@ void deliver_kept(const Config &cfg, const std::vector<Row> &results, bool patie
   }
 }
 } // namespace
-void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue) {
+void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue, bool empty) {
   // Repository hooks and signing prompts must not block a rescue commit.
   auto run = [&](Args args) {
     if (rescue)
@@ -723,12 +767,12 @@ void commit_work(const fs::path &tree, const string &branch, const string &messa
     return git(tree, args);
   };
   require(run({"rev-parse", "--symbolic-full-name", "HEAD"}) == "refs/heads/" + branch, "the agent switched branches");
-  if (run({"status", "--porcelain", "--untracked-files=all"}).empty())
+  if (run({"status", "--porcelain", "--untracked-files=all"}).empty() && !empty)
     return;
   if (rescue) // a killed Git process leaves its lock behind
     fs::remove(tree / run({"rev-parse", "--git-path", "index.lock"}));
   run({"add", "-A", "--", "."});
-  run({"commit", "-q", "-m", message});
+  run({"commit", "-q", "--allow-empty", "--cleanup=whitespace", "-m", message});
 }
 bool push_work(const fs::path &tree, const string &branch, const string &commit) {
   // Only ever this job's own branch, and never forced.
@@ -794,6 +838,7 @@ void worker(Client c, Options o) {
   cfg.client = c;
   cfg.timeout = number(o.get("--timeout", env("ORC_JOB_TIMEOUT", "0")), 0, 604800);
   cfg.log_limit = number(o.get("--log-bytes", env("ORC_LOG_BYTES", "0")), 0);
+  cfg.idle = number(env("ORC_CHAT_IDLE", "3600"), 0);
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
   cfg.push = o.flag("--push");
@@ -809,7 +854,10 @@ void worker(Client c, Options o) {
                {"slots", to_string(slots)},
                {"interactive", "0"},
                {"chats", o.flag("--chats") ? "1" : "0"},
-               {"host", o.get("--host")}};
+               // A dot stands for the coordinator's own machine
+               {"host", o.get("--host", c.host.empty() ? "." : "")}};
+  cfg.save = o.get("--save");
+  const bool join = o.flag("--join");
   auto check = o.get("--check");
   if (!check.empty()) {
     cfg.check.push_back(check);
@@ -817,6 +865,12 @@ void worker(Client c, Options o) {
       cfg.check.push_back(o.get("--check-arg"));
   }
   o.done();
+  if (join) {
+    // Only say what this machine offers, so that jobs can be queued for it.
+    cfg.claim["jobs"] = cfg.claim["chats"] = "0";
+    c.ask("claim", cfg.claim);
+    return;
+  }
   require(!cfg.cmd.empty(), "expected -- PROGRAM ARGS");
   auto root = git(".", {"rev-parse", "--show-toplevel"});
   fs::current_path(root);
@@ -852,7 +906,7 @@ void worker(Client c, Options o) {
       auto slot = std::make_shared<Reservation>(), accelerator = std::make_shared<Reservation>();
       auto offer = cfg.claim;
       bool available = resources_available(memory, disk, load);
-      // A chat mostly waits for a person, so it opens while every slot is busy.
+      // A person mostly thinks, so a chat opens while every slot is busy.
       if (available && (before >= slots || !slot->acquire("slot", limit))) {
         available = chats;
         offer["jobs"] = "0";
@@ -863,18 +917,18 @@ void worker(Client c, Options o) {
       pause = 2s;
       if (!jobs.empty()) {
         const auto &job = jobs.front();
-        const bool chat = job.at("policy") == "chat";
+        const bool open = job.at("interactive") == "1";
         const auto tags = "," + job.at("tags") + ",";
-        if (chat)
+        if (open)
           slot.reset();
-        if (chat || (tags.find(",gpu,") == string::npos && tags.find(",cuda,") == string::npos))
+        if (open || (tags.find(",gpu,") == string::npos && tags.find(",cuda,") == string::npos))
           accelerator.reset();
-        busy += !chat;
-        running.push_back(std::async(std::launch::async, [&, job, chat, slot, accelerator]() mutable {
+        busy += !open;
+        running.push_back(std::async(std::launch::async, [&, job, open, slot, accelerator]() mutable {
           attempt(job);
           slot.reset();
           accelerator.reset();
-          busy -= !chat;
+          busy -= !open;
         }));
         continue;
       }

@@ -1,18 +1,19 @@
-"""Turn an agent's event stream on stdin into a readable log on stdout.
+"""Run an agent and turn its event stream into a readable log.
 
-    agent-log.py MEMO RESUME
+    agent-log.py FOLDER PROGRAM ARGS...
 
-MEMO gets the agent's final message. RESUME gets the session ID, for agents that pick
-their own. When a usage limit refuses the job, the file limit next to MEMO gets the
-time it ends. Output that is not an event is passed on, and is the memo of an agent that
-sends no events. oracle-job.sh and laptop-job.sh use it.
+FOLDER is the run's folder. The agent's final message goes to memo there. Its session ID goes
+to session, for agents that pick their own. When its provider refuses it, hold gets the time
+until which it cannot work, and why. Output that is not an event is passed on, and is the memo
+of an agent that sends no events. job.sh uses this.
 """
-import json, re, sys, time
+import collections, json, re, subprocess, sys, threading, time
 from pathlib import Path
-memo, resume = sys.argv[1:]
-result = last = known = None
+folder = Path(sys.argv[1])
+result = last = known = until = None
 LIMIT = 60000
 raw = bytearray()
+tail = collections.deque(maxlen=100)
 
 
 def message(text):
@@ -22,12 +23,17 @@ def message(text):
     return text.replace("\0", "")
 
 
+def out(line, to=sys.stdout):
+    tail.append(line)
+    print(line, file=to, flush=True)
+
+
 def say(text, lead="", lines=None):
     rows = str(text).strip().splitlines()
     for row in rows[:lines]:
-        print(lead + (row[:200] if lines else row))
+        out(lead + (row[:200] if lines else row))
     if lines and len(rows) > lines:
-        print(f"{lead}({len(rows) - lines} more lines)")
+        out(f"{lead}({len(rows) - lines} more lines)")
 
 
 def used(tool, given):
@@ -40,16 +46,11 @@ def remember(session):
     global known
     if session != known:
         known = session
-        with open(resume, "a") as f:
-            f.write("session=" + session + "\n")
-
-
-def limited(until):
-    Path(memo).with_name("limit").write_text(str(int(until)))
+        (folder / "session").write_text(session)
 
 
 def event(e):
-    global result, last
+    global result, last, until
     kind, item, part = e.get("type"), e.get("item") or {}, e.get("part") or {}
     if re.fullmatch("ses_[0-9A-Za-z]{8,64}", str(e.get("sessionID"))):  # OpenCode, in every event
         remember(e["sessionID"])
@@ -73,7 +74,7 @@ def event(e):
                 got = part.get("content") or ""
                 say(got if isinstance(got, str) else "\n".join(p.get("text", "") for p in got), "  ", 3)
     elif kind == "rate_limit_event" and e["rate_limit_info"]["status"] == "rejected":  # Claude
-        limited(e["rate_limit_info"]["resetsAt"])
+        until = int(e["rate_limit_info"]["resetsAt"])
     elif kind == "result":
         result = message(e.get("result") or "")
         if result != last:
@@ -92,11 +93,35 @@ def event(e):
         say(text)
         left = re.findall(r"(\d+) (day|hour|minute)", text.partition("again in ")[2])  # Codex
         if left:
-            limited(time.time() + sum(int(n) * dict(day=86400, hour=3600, minute=60)[unit] for n, unit in left))
+            until = time.time() + sum(int(n) * dict(day=86400, hour=3600, minute=60)[unit] for n, unit in left)
 
 
-sys.stdout.reconfigure(errors="replace", line_buffering=True)
-for line in sys.stdin.buffer:
+def refused(lines):
+    """Until when the provider refuses this agent, and why, from the end of a failed job's log."""
+    now = time.time()
+    for line in (line for line in lines if len(line) < 300):
+        if line.startswith("You've hit your ") and "limit" in line:
+            return until if until and until > now else now + 3600, line
+        if line.startswith(("Not logged in", "Login expired")) and "/login" in line:
+            return now + 3600, line
+    text = "\n".join(lines)
+    if re.search("401 Unauthorized|invalid_api_key", text):
+        return now + 3600, "the provider refused the login, sign in again"
+    if re.search("429 Too Many Requests|rate_limit_exceeded", text):
+        return now + 60, "provider rate limit"
+
+
+def errors():
+    for line in agent.stderr:
+        out(line.decode("utf-8", "replace").rstrip("\n"), sys.stderr)
+
+
+for stream in (sys.stdout, sys.stderr):
+    stream.reconfigure(errors="replace")
+agent = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+listener = threading.Thread(target=errors)
+listener.start()
+for line in agent.stdout:
     text = line.decode("utf-8", "replace")
     try:
         e = json.loads(text)
@@ -105,12 +130,17 @@ for line in sys.stdin.buffer:
     except (ValueError, RecursionError):
         raw.extend(message(text).encode())
         del raw[:-LIMIT]
-        print(text, end="")
+        out(text.rstrip("\n"))
         continue
     try:
         event(e)
     except (KeyError, TypeError, AttributeError):
         pass  # an event this version does not know
-with open(memo, "wb") as f:
-    data = (result or last).encode("utf-8", "replace") if result or last else raw
+listener.join()
+code = agent.wait()
+with open(folder / "memo", "wb") as f:
+    data = (result or last).encode("utf-8", "replace") if result or last else raw.rstrip()
     f.write(data[-LIMIT:].decode("utf-8", "ignore").encode())
+if code and (why := refused(tail)):
+    (folder / "hold").write_text(f"{int(why[0])} {why[1]}\n")
+sys.exit(code if code >= 0 else 128 - code)

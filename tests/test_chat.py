@@ -35,7 +35,7 @@ class ChatTest(unittest.TestCase):
             if check():
                 return
             time.sleep(0.05)
-        self.fail(self.orc("list"))
+        self.fail(self.orc("log"))
 
     def stays(self, seconds):
         """The job keeps running for this long."""
@@ -87,13 +87,13 @@ class ChatTest(unittest.TestCase):
         self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
         (self.bin / "claude").write_text(f"""#!{sys.executable}
 import sys, os
-assert sys.argv[1:] == ['--model', 'opus'] and os.isatty(0)
+assert sys.argv[1] == '--session-id' and sys.argv[3:] == ['--model', 'opus'] and os.isatty(0)
 open('ready', 'w').close()
 open('answer', 'w').write(input())
 """)
         (self.bin / "claude").chmod(0o755)
         self.orc("chat", "--model", "opus")
-        script = Path(__file__).resolve().parents[1] / "scripts/laptop-job.sh"
+        script = Path(__file__).resolve().parents[1] / "scripts/job.sh"
         self.worker = subprocess.Popen([Orc, "worker", "--once", "--name", "laptop-claude", "--chats",
                                         "--agent", "claude", "--timeout", "1",
                                         "--", "bash", script], env=self.env, cwd=self.repo)
@@ -116,14 +116,13 @@ open('answer', 'w').write(input())
         self.stays(1.5)
         master, client = self.attach()
         os.write(master, b"hello\r")
-        task = self.ends("review")
+        task = self.ends("idle")
         self.assertEqual(task["session"], session)
         self.assertEqual(self.git("show", task["branch"] + ":answer"), "hello")
-        self.assertEqual(self.orc("logs", 1), [])
 
     def test_leaving_a_chat_with_ctrl_c_is_not_a_failure(self):
         self.env.pop("TMUX", None)
-        for n, (op, code, status) in enumerate((("chat", "exit 130", "completed"), ("chat", "echo hi > made; exit 130", "review"),
+        for n, (op, code, status) in enumerate((("chat", "exit 130", "idle"), ("chat", "echo hi > made; exit 130", "idle"),
                                                 ("chat", "exit 1", "failed"), ("run", "exit 130", "failed")), 1):
             self.orc(op, *(["work"] if op == "run" else []), "--agent", "claude")
             self.run_cmd(Orc, "worker", "--name", "node", "--chats", "--drain", "--agent", "claude", "--", "bash", "-c", code)
@@ -161,7 +160,7 @@ open('answer', 'w').write(input())
             session = self.show(chat)["session"]
             self.until(lambda: (self.home / "runs" / session / "ready").exists())
             self.run_cmd("tmux", "-L", session, "send-keys", "-t", session, "Enter")
-            self.until(lambda: self.show(chat)["status"] == "completed")
+            self.until(lambda: self.show(chat)["status"] == "idle")
             if kind:
                 self.assertEqual([w.wait(20) for w in workers], [0, 0, 0])
             else:

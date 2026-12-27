@@ -25,7 +25,7 @@ struct Process::Impl {
         auto key = item.substr(0, item.find('='));
         static const Args allowed{"HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG",
                                   "TZ", "COLORTERM", "CUDA_VISIBLE_DEVICES", "CUDA_HOME",
-                                  "ORACLE_UNIT", "ORACLE_AGENT_HOME", "ORACLE_RESUME_HOURS",
+                                  "ORC_UNIT", "ORC_AGENT_HOME", "ORC_COPY_HOURS",
                                   "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"};
         if (std::find(allowed.begin(), allowed.end(), key) == allowed.end() &&
             !key.starts_with("LC_"))

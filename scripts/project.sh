@@ -9,7 +9,7 @@ umask 077
 project=$1 first=$2
 [[ $project =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && $first =~ ^[0-9a-f]{40,64}$ ]] || { echo "invalid project" >&2; exit 2; }
 trap 'echo "The server stopped at: $BASH_COMMAND" >&2' ERR
-scripts=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/common.sh"
 orc=$HOME/.local/bin/orc
 root=$HOME/.local/state/orc-projects/$project
 state=$root/state repo=$root/repo.git
@@ -42,6 +42,12 @@ git -C "$clone" config user.name "Orc"
 git -C "$clone" config user.email "orc@localhost"
 git -C "$clone" config orc.project "$project"
 printf '{"v":"1","op":"init","project":"%s"}\n' "$project" | ORC_HOME=$state "$orc" serve --project "$project" >/dev/null
+# Agents run as another user, so only programs that everyone can run count.
+agents=$(PATH=/usr/local/bin:/usr/bin:/bin installed_agents)
+[[ -n $agents ]] || { echo "No agent is installed on the server for all users" >&2; exit 4; }
+worker="$orc worker --project $project --name $(machine_name) --chats --agent $agents --concurrency 2"
+# Jobs can now be queued for this machine. A worker that is busy has already said this.
+ORC_HOME=$state $worker --join || true
 
 sudo -n tee "/etc/systemd/system/$unit@.service" >/dev/null <<EOF
 [Unit]
@@ -54,13 +60,13 @@ CollectMode=inactive-or-failed
 User=$USER
 WorkingDirectory=$clone
 Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=ORACLE_UNIT=%n
+Environment=ORC_UNIT=%n
 Environment=ORC_HOME=$state ORC_MACHINE_SLOTS=2
 Environment=ORC_JOB_TIMEOUT=7200 ORC_MIN_DISK_MIB=2048 ORC_MIN_FREE_MIB=768
 UMask=0077
-ExecStart=$orc worker --project $project --name oracle --chats --agent claude,codex --concurrency 2 --drain --push -- bash $scripts/oracle-job.sh
+ExecStart=$worker --drain --push --save "bash $scripts/isolated.sh --save" -- bash $scripts/job.sh bash $scripts/isolated.sh
 KillMode=mixed
-TimeoutStopSec=20
+TimeoutStopSec=60
 EOF
 # Picks up jobs still queued after a reboot, a crash or a failed start.
 sudo -n tee "/etc/systemd/system/$unit.timer" >/dev/null <<EOF

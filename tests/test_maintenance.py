@@ -56,7 +56,7 @@ class Base(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("ORC_", "GIT_", "ORACLE_"))}
         self.env.update(HOME=str(self.user), PATH=f"{self.bin}:/usr/bin:/bin", ORC_HOME=str(self.home), ORC_BIN=Orc,
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                        ORACLE_AGENT_HOME=str(self.root/"agent"))
+                        ORC_AGENT_HOME=str(self.root/"agent"))
         self.git("init", "-qb", "main")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.invalid")
@@ -86,7 +86,7 @@ class Base(unittest.TestCase):
 
     def job(self, code="touch new", status=None):
         """Run one job, make it old, and return its checkout."""
-        i = self.orc("assign", "job")[0]["id"]
+        i = self.orc("run", "job")[0]["id"]
         self.run_cmd(Orc, "worker", "--once", *self.worker, "--", "bash", "-c", code)
         with sqlite3.connect(self.db) as con:
             con.execute("UPDATE runs SET finished=1")
@@ -109,13 +109,13 @@ class Laptop(Base):
                          f'ORC_HOME="{self.root}/far" exec "{Orc}" serve\n')
         self.run_cmd(Orc, "init", "--project", "demo", "--local")
         for _ in range(3):
-            self.run_cmd(Orc, "--local", "assign", "a different job with the same number")
+            self.run_cmd(Orc, "--local", "run", "a different job with the same number")
         self.run_cmd(Orc, "init", "--project", "demo", "--connect", "far")
 
     def test_reviewed_merged_and_unmerged(self):
         merged, unmerged, waiting = (self.job(f"echo {n} > file{n}") for n in range(3))
-        self.orc("resolve", 1, "merged")
-        self.orc("resolve", 2, "not needed")
+        self.orc("close", 1, "merged")
+        self.orc("close", 2, "not needed")
         self.git("merge", "-q", "--no-edit", "orc/"+merged.parent.name)
         cache = merged/"node_modules"
         cache.mkdir()
@@ -172,7 +172,7 @@ class Laptop(Base):
         fd = os.open(tree.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertIn("open in orc attach", self.clean("--apply"))
+            self.assertIn("still in use", self.clean("--apply"))
             self.assertTrue(tree.exists())
             self.assertEqual(self.branches(), ["orc/"+tree.parent.name])
         finally:
@@ -223,7 +223,7 @@ class Laptop(Base):
         self.git("clone", "-q", "--bare", self.repo, remote)
         self.git("remote", "add", "origin", remote)
         tree = self.job()
-        self.orc("resolve", 1, "merged")
+        self.orc("close", 1, "merged")
         branch = "orc/"+tree.parent.name
         self.git("push", "-q", "origin", branch)
         self.git("clone", "-q", remote, other)
@@ -315,7 +315,7 @@ exec "$@"
         self.job("echo noise; touch new")
         gc = (sys.executable, TOOL, "gc")
         self.assertIn("eligible log chunks 0", self.run_cmd(*gc))
-        self.orc("resolve", 1, "merged")
+        self.orc("close", 1, "merged")
         self.assertIn("eligible log chunks 1", self.run_cmd(*gc))
 
     def timers(self, script="backup-timer.sh", *args, ok=True):
@@ -366,7 +366,7 @@ eval "${{line//%h/\\"$HOME\\"}}"
 
     def test_daily_backup_restores_to_a_working_queue(self):
         self.job("echo result")
-        self.orc("assign", "still queued")
+        self.orc("run", "still queued")
         with sqlite3.connect(self.db) as con:  # recent writes are still only in the WAL
             con.execute("INSERT INTO messages(task,sender,body) VALUES(1,'human','late')")
             self.assertTrue(con.execute("PRAGMA journal_mode").fetchone() == ("wal",))
@@ -377,8 +377,8 @@ eval "${{line//%h/\\"$HOME\\"}}"
         shutil.rmtree(self.home)
         self.run_cmd(sys.executable, TOOL, "restore", saved)
         self.assertEqual(self.orc("doctor")[0]["integrity"], "ok")
-        self.assertEqual(self.orc("thread", 1)[0]["body"], "late")
-        self.assertEqual(self.run_cmd(Orc, "logs", "1"), "result\n")
+        self.assertEqual(self.orc("show", 1)[0]["thread"][0]["body"], "late")
+        self.assertEqual(self.run_cmd(Orc, "watch", "1"), "result\n")
         self.run_cmd(Orc, "worker", "--once", "--", "true")
         self.assertEqual(self.orc("show", 2)[0]["status"], "completed")
         self.assertIn("Orc maintenance failed", self.run_cmd(sys.executable, TOOL, "restore", saved, ok=False))
