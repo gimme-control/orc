@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""orclearn: a tutor in the terminal.
+
+It finds out what you already know, plans a path from there, and teaches one step at a time.
+The teaching comes from LearnHarness (https://github.com/amosblomqvist/learnharness), whose
+prompts and tool definitions are in prompts/ word for word.
+
+The model is any command that reads a prompt on stdin and prints a reply. The lesson lives in
+a file here, not in the model, so you can change models in the middle of one.
+
+SPDX-License-Identifier: AGPL-3.0-only
+"""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import readline  # noqa: F401  line editing for input()
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+
+HERE = Path(__file__).resolve().parent/"prompts"
+STATE = Path(os.environ.get("ORCLEARN_HOME") or Path.home()/".local/state/orclearn")
+ROOT = Path.cwd().resolve()
+SPEC = json.loads((HERE/"tools.json").read_text(encoding="utf-8"))
+TOOLS, TEXTS = SPEC["tools"], SPEC["texts"]
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+HELP = """\
+/side QUESTION   ask a helper without answering what is open
+/skip            pass on this question or problem
+/recall          switch between multiple choice and answering in your own words
+/command CMD     use another model from here on
+/quit            leave, the lesson is saved
+End a line with \\ to keep writing on the next one."""
+NEEDS = """\
+orclearn needs a command that runs a model. It gets the prompt on stdin and prints the reply:
+
+    orclearn --command 'codex exec -'
+    orclearn --command 'ollama run qwen3'
+    orclearn --command 'claude -p'
+
+Or set ORCLEARN_COMMAND."""
+
+
+class Quit(Exception):
+    pass
+
+
+class Skip(Exception):
+    pass
+
+
+class ModelError(Exception):
+    pass
+
+
+# Screen. Everything a model wrote goes through clean() before it reaches the terminal.
+
+def clean(text):
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", str(text))
+    return "".join(c for c in text.replace("\r\n", "\n").expandtabs(4) if c == "\n" or c.isprintable())
+
+
+def bold(text):
+    return f"\x1b[1m{text}\x1b[0m"
+
+
+def dim(text):
+    return f"\x1b[2m{text}\x1b[0m"
+
+
+def show(text, indent=""):
+    room, code = min(shutil.get_terminal_size().columns, 90), False
+    for line in clean(text).strip("\n").split("\n"):
+        if line.lstrip().startswith("```"):
+            code = not code
+        elif code:
+            print(f"{indent}    \x1b[36m{line}\x1b[0m")
+        elif line.lstrip().startswith("|"):
+            print(indent + line)
+        elif line.startswith("#"):
+            print(indent + bold(line.lstrip("# ")))
+        else:
+            hang = indent + " "*len(re.match(r"\s*([-*]\s+|\d+[.)]\s+|>\s*)?", line)[0])
+            out = textwrap.fill(line, room, initial_indent=indent, subsequent_indent=hang, break_on_hyphens=False)
+            print(re.sub(r"\*\*(.+?)\*\*", lambda m: bold(m[1]), out, flags=re.S))
+
+
+def title(*parts):
+    print("\n" + bold(" · ".join(clean(p) for p in parts if p)))
+
+
+def type_in(prompt):
+    # \1 and \2 tell readline which characters take no room.
+    try:
+        text = input(f"\1\x1b[36m\2{prompt}\1\x1b[0m\2")
+        while text.endswith("\\"):
+            text = text[:-1] + "\n" + input("  ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise Quit from None
+    return text.strip()
+
+
+# The model.
+
+def run(command, prompt):
+    p = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         encoding="utf-8", errors="replace", start_new_session=True)
+    try:
+        out, err = p.communicate(prompt)
+    except KeyboardInterrupt:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGTERM)
+        p.wait()
+        raise ModelError("Stopped.") from None
+    if p.returncode or not out.strip():
+        why = clean(err).strip() or clean(out).strip() or "It printed nothing."
+        raise ModelError(f"The model command failed ({p.returncode}): {command}\n" + "\n".join(why.split("\n")[-8:]))
+    return clean(out).strip()
+
+
+def split(reply):
+    """The text for the learner and the tool call after it, if there is one."""
+    reply = re.split(r"\n<(?:learner|result)\b", reply)[0]  # some models go on to play the learner
+    found = re.search(r'<tool name="?([\w-]+)"?\s*>\s*(?:```(?:json)?\s*)?', reply)
+    text = reply[:found.start()] if found else reply
+    if found and text.count("```") % 2:  # the block itself was fenced
+        text = text[:text.rindex("```")]
+    text = re.sub(r"^\s*<you>|</you>\s*$", "", text).strip()
+    if not found:
+        return text, None
+    try:
+        args, _ = json.JSONDecoder(strict=False).raw_decode(reply, found.end())
+        return text, {"name": found[1], "args": args}
+    except ValueError as e:
+        return text, {"name": found[1], "raw": reply[found.end():], "error": f"The arguments are not valid JSON: {e}"}
+
+
+# Tool arguments. The checks and their wording are LearnHarness's.
+
+def bare(value):
+    return value.strip(" \t\r\n:.\"'`")
+
+
+def heal(schema, value):
+    """Undo what weaker models do to a good argument: JSON inside a string, quotes around a word."""
+    if isinstance(value, str) and "enum" in schema and value not in schema["enum"]:
+        return None if bare(value) == "null" and None in schema["enum"] else bare(value)
+    if isinstance(value, str) and schema.get("type") in ("array", "object", "boolean", "integer"):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return value
+    if isinstance(value, dict):
+        return {k: heal(schema.get("properties", {}).get(k, {}), v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [heal(schema.get("items", {}), v) for v in value]
+    return value
+
+
+def misfits(schema, value, at="arguments"):
+    if "enum" in schema:
+        return [] if value in schema["enum"] else [f"{at} must be one of {json.dumps(schema['enum'])}"]
+    if "anyOf" in schema:
+        tries = [misfits(s, value, at) for s in schema["anyOf"]]
+        return [] if [] in tries else tries[0]
+    kind = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int}.get(schema.get("type"), object)
+    if not isinstance(value, kind):
+        return [f"{at} must be a {schema['type']}"]
+    out = []
+    if kind is dict:
+        out += [f"{at}.{k} is required" for k in schema.get("required", []) if k not in value]
+        for k, v in value.items():
+            out += misfits(schema.get("properties", {}).get(k, {}), v, f"{at}.{k}")
+    if kind is list:
+        if len(value) < schema.get("minItems", 0):
+            out.append(f"{at} needs at least {schema['minItems']} items")
+        for i, v in enumerate(value):
+            out += misfits(schema.get("items", {}), v, f"{at}[{i}]")
+    return out
+
+
+def value_of(option):
+    return option.get("value", "").strip() or option["label"].strip()
+
+
+def right_values(args):
+    """correctAnswer as a list of option values. An exact match always wins over tidying it up."""
+    values, answer = [value_of(o) for o in args["options"]], args["correctAnswer"]
+    if isinstance(answer, str):
+        if answer.strip().startswith("[") and answer.strip() not in values:
+            try:
+                answer = [str(v) for v in json.loads(answer)]
+            except ValueError:
+                pass
+        answer = [answer] if isinstance(answer, str) else answer
+    return list(dict.fromkeys(v.strip() if v.strip() in values else bare(v) for v in answer))
+
+
+def option_problems(options):
+    out, seen = [], []
+    for i, option in enumerate(options):
+        if not option["label"].strip():
+            out.append(f"options[{i}].label is empty — every option needs a label.")
+            continue
+        if value_of(option) in seen:
+            out.append(f'Two options resolve to the same value "{value_of(option)}" — options must be distinct.')
+        seen.append(value_of(option))
+    return out
+
+
+def answer_problems(args):
+    values, right = [value_of(o) for o in args["options"]], right_values(args)
+    if not right or "" in right:
+        return ["correctAnswer is required — provide the value (or label) of the correct option(s)."]
+    out = [f'correctAnswer "{v}" does not match any option value. Valid values: {", ".join(json.dumps(k, ensure_ascii=False) for k in values)}. '
+           "Copy the exact value (or label) of the intended option — never a paraphrase or slug." for v in right if v not in values]
+    if len(right) > 1 and not args.get("multiSelect"):
+        out.append(f"correctAnswer lists {len(right)} values but multiSelect is not true — a single-select question with several "
+                   "correct answers can never be answered correctly. Set multiSelect: true, or make exactly one option correct.")
+    return out
+
+
+def parse_plan(mermaid):
+    """The plan map: its nodes in teaching order, what each one needs, and everything wrong with it."""
+    names, needs, bad = {}, {}, []
+    lines = [(n, line.strip()) for n, line in enumerate(mermaid.splitlines(), 1)]
+    lines = [(n, line) for n, line in lines if line and not line.startswith("%%")]
+    if not lines:
+        return [], {}, {}, ["The plan is empty — expected a `graph TD` block with nodes and `-->` requires-edges."]
+    if not re.fullmatch(r"(graph|flowchart)\s+(td|tb|lr|rl|bt)", lines[0][1], re.I):
+        bad.append(f"line {lines[0][0]}: expected the header `graph TD` (or flowchart TD/TB) first, got `{lines[0][1]}`.")
+    for n, line in lines[1:]:
+        ends = []
+        for part in re.split(r"-->|==>|-\.->", line):
+            m = re.fullmatch(r"([^\s()\[\]]+)\s*(?:\[([^\[\]]*)\]|\(([^()]*)\))?", part.strip())
+            if not m:
+                bad.append(f"line {n}: can't parse `{line}` — ids are the strict part (lowercase slugs: a-z, 0-9, hyphens, underscores); "
+                           "node lines (`slug[title]`) and requires-edges (`a --> b`) are the accepted forms; "
+                           "subgraphs, styles, and classes are not part of the subset.")
+                break
+            if not re.fullmatch(r"[a-z0-9]+([_-][a-z0-9]+)*", m[1]):
+                bad.append(f"line {n}: node id `{m[1]}` must be a lowercase slug (a-z, 0-9, joined by hyphens or underscores — "
+                           "e.g. `chain-rule-intuition`); ids are permanent and checks reference them.")
+                break
+            label = (m[2] or m[3] or "").strip().strip("\"'").strip()
+            if names.get(m[1], m[1]) == m[1]:
+                names[m[1]] = label or m[1]
+            needs.setdefault(m[1], [])
+            ends.append(m[1])
+        for a, b in zip(ends, ends[1:]):
+            if a == b:
+                bad.append(f"line {n}: self-loop `{a} --> {b}` — a node can't require itself.")
+            elif a not in needs[b]:
+                needs[b].append(a)
+    if not names and not bad:
+        bad.append("No nodes found — the plan needs at least one.")
+    order = []
+    while len(order) < len(names):
+        ready = [k for k in names if k not in order and all(a in order for a in needs[k])]
+        if not ready:
+            if not bad:
+                bad.append(f"These nodes form a cycle: {', '.join(k for k in names if k not in order)}. "
+                           '"from" must be understood before "to" — the tree is a DAG.')
+            break
+        order.append(ready[0])
+    return order, names, needs, bad
+
+
+# Files the tutor can read: only under the folder the lesson was opened in, and nothing that looks like a secret.
+
+SECRET = re.compile(r"^(\.env.*|\.ssh|\.aws|\.gnupg|\.netrc|\.git|id_(rsa|dsa|ecdsa|ed25519).*|.*\.(pem|key|p12)|.*credentials.*|auth\.json)$", re.I)
+SKIP = {"node_modules", "__pycache__", ".venv", "venv"}
+
+
+def inside(path):
+    p = (ROOT/Path(path or ".").expanduser()).resolve()
+    if not p.is_relative_to(ROOT):
+        raise ValueError(f"{path} is outside the lesson's folder")
+    if any(SECRET.match(part) for part in p.relative_to(ROOT).parts):
+        raise ValueError(f"{path} is private")
+    return p
+
+
+def walk(path):
+    for folder, dirs, files in os.walk(inside(path)):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP and not SECRET.match(d))
+        for f in sorted(files):
+            if not SECRET.match(f) and (Path(folder)/f).resolve().is_relative_to(ROOT):
+                yield Path(folder)/f
+
+
+def first(found, limit):
+    out = []
+    for line in found:
+        if len(out) == limit:
+            return "\n".join(out) + f"\n[more than {limit}, narrow it down]"
+        out.append(line)
+    return "\n".join(out) or "Nothing found."
+
+
+def read(path, offset=1):
+    lines, start = inside(path).read_text(encoding="utf-8", errors="replace").split("\n"), max(offset, 1)
+    out = "\n".join(lines[start-1:start+499])[:50000]
+    end = start + out.count("\n")
+    return out + (f"\n[lines {start}-{end} of {len(lines)}, go on with offset {end+1}]" if end < len(lines) else "")
+
+
+def ls(path="."):
+    return first((p.name + "/"*p.is_dir() for p in sorted(inside(path).iterdir()) if not SECRET.match(p.name)), 500)
+
+
+def find(pattern, path="."):
+    return first((str(p.relative_to(ROOT)) for p in walk(path) if p.match(pattern)), 200)
+
+
+def grep(pattern, path="."):
+    want = re.compile(pattern, re.I)
+    files = [inside(path)] if inside(path).is_file() else walk(path)
+
+    def lines():
+        for p in files:
+            if p.stat().st_size < 1_000_000 and b"\0" not in (data := p.read_bytes()):
+                for n, line in enumerate(data.decode("utf-8", "replace").split("\n"), 1):
+                    if want.search(line):
+                        yield f"{p.relative_to(ROOT)}:{n}: {line.strip()[:300]}"
+    return first(lines(), 100)
+
+
+def takes(required, **named):
+    named = {k: v if isinstance(v, dict) else {"type": "string", "description": v} for k, v in named.items()}
+    return {"type": "object", "properties": named, "required": required}
+
+
+FILES = {
+    "read": (read, "Read a text file, 500 lines at a time.",
+             takes(["path"], path="The file", offset={"type": "integer", "description": "First line to read, from 1"})),
+    "ls": (ls, "List a folder.", takes([], path="The folder, if not the lesson's")),
+    "find": (find, "Find files by name.", takes(["pattern"], pattern="A glob such as *.py or notes*", path="Where to look")),
+    "grep": (grep, "Search inside files.", takes(["pattern"], pattern="A regular expression, case ignored", path="A file or folder")),
+}
+
+
+# What the model is told. The order is LearnHarness's: base, the agent's own files, the shared ones.
+
+def compose(agent):
+    shared = sorted((HERE/"shared").glob("*.md"))
+    own = sorted((HERE/agent).glob("*.md"))
+    if agent == "side-chat":
+        files = [own[0], *[f for f in shared if f.name[:2] in ("10", "15")], HERE/"terminal.md", own[1]]
+    elif agent == "practice":
+        files = [*own, *[f for f in shared if f.name[:2] in ("10", "15", "16", "35")], HERE/"terminal.md"]
+    else:
+        files = [HERE/"system-prompt.md", *own, *shared, HERE/"terminal.md"]
+    return "\n\n---\n\n".join(f.read_text(encoding="utf-8").strip() for f in files)
+
+
+def as_call(call):
+    return f'<tool name="{call["name"]}">\n{call["raw"] if "raw" in call else json.dumps(call["args"], ensure_ascii=False)}\n</tool>'
+
+
+class Lesson:
+    """A lesson is its log. Whose turn it is, the phase, the plan and the open question all follow from it,
+    so a lesson can stop anywhere and go on later."""
+
+    command = ""
+    shown = ""  # the open question as the learner sees it, once they see it
+
+    def __init__(self, path, data):
+        self.path, self.data, self.log = path, data, data["log"]
+
+    @classmethod
+    def new(cls, topic, practice):
+        slug = "-".join(re.findall(r"\w+", topic.lower())[:6])[:50]
+        path = STATE/f"{time.strftime('%Y-%m-%d-%H%M%S')}-{slug}.json"
+        lesson = cls(path, {"topic": topic, "practice": practice, "recall": False, "log": []})
+        lesson.add("learner", topic)
+        return lesson
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        part = self.path.with_suffix(".part")
+        part.write_text(json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(part, self.path)
+
+    def add(self, who, text, **more):
+        """VIEW is what the learner saw, when that is not TEXT."""
+        self.log.append({"who": who, "text": text, **more})
+        self.save()
+
+    # Read from the log.
+
+    def last(self):
+        return next(e for e in reversed(self.log) if e["who"] != "side")
+
+    def results(self, *names):
+        return [e for e in self.log if e["who"] == "result" and e["tool"] in names and not e.get("bad")]
+
+    @property
+    def agent(self):
+        return "practice" if self.data["practice"] else "teacher" if self.results("probe_done") else "prober"
+
+    def plan(self):
+        done = self.results("plan_init")
+        return parse_plan(done[-1]["args"]["mermaid"]) if done else ([], {}, {}, [])
+
+    def open_problem(self):
+        done = self.results("problem", "conclude")
+        return done[-1]["args"] if done and done[-1]["tool"] == "problem" else None
+
+    def tools(self):
+        recall = self.data["recall"]
+        names = {"prober": ["recall" if recall else "probe", "ask_user_question", "probe_done"],
+                 "teacher": ["explain" if recall else "quiz", "ask_user_question", "plan_init"],
+                 "practice": ["problem", "conclude"]}[self.agent]
+        return {**{n: TOOLS[n] for n in names}, **{n: {"description": d, "parameters": s} for n, (_, d, s) in FILES.items()}}
+
+    def prompt(self):
+        tools = "\n\n".join(f"## {n}\n\n{t['description'].strip()}\n\nSchema: {json.dumps(t['parameters'], ensure_ascii=False)}"
+                            for n, t in self.tools().items())
+        talk = []
+        for e in self.log:
+            if e["who"] == "tutor":
+                talk.append("<you>\n" + "\n\n".join(filter(None, [e["text"], e.get("call") and as_call(e["call"])])) + "\n</you>")
+            elif e["who"] == "result":
+                talk.append(f'<result tool="{e["tool"]}">\n{e["text"]}\n</result>')
+            else:
+                talk.append(f"<learner>\n{e['text']}\n</learner>")
+        return "\n\n---\n\n".join([compose(self.agent), (HERE/"tool-calls.md").read_text(encoding="utf-8").strip() + "\n\n" + tools,
+                                   "# The conversation so far\n\n" + "\n\n".join(talk),
+                                   "Write your next reply to the learner now: only the reply, with a tool block at the end if you need one."])
+
+    # Turns.
+
+    def listen(self, prompt, skip=False):
+        """What the learner types. Commands are handled here, wherever they are typed."""
+        while True:
+            text = type_in(prompt)
+            word, _, rest = text.partition(" ")
+            rest = rest.strip()
+            if word == "/quit":
+                raise Quit
+            elif word == "/skip" and skip:
+                raise Skip
+            elif word == "/skip":
+                print(dim("There is nothing to skip here."))
+            elif word == "/side" and rest:
+                self.side(rest)
+            elif word == "/command":
+                self.command = rest or self.command
+                print(dim(f"The model is: {self.command}"))
+            elif word == "/recall":
+                self.data["recall"] = not self.data["recall"]
+                self.save()
+                print(dim("From the next question you " + ("answer in your own words." if self.data["recall"] else "pick from choices.")))
+            elif re.fullmatch(r"/[a-z]+", word):
+                print(dim(HELP))
+            else:
+                return text
+
+    def think(self, prompt):
+        print(dim("thinking…"), end="", flush=True)
+        try:
+            return run(self.command, prompt)
+        finally:
+            print("\r\x1b[K", end="", flush=True)
+            if sys.stdin.isatty():  # keys pressed while waiting must not answer the next question
+                termios.tcflush(sys.stdin, termios.TCIFLUSH)
+
+    def step(self):
+        last = self.last()
+        if last["who"] == "tutor" and last.get("call"):
+            self.act(last["call"])
+        elif last["who"] == "tutor" or last.get("wait"):
+            self.hear()
+        else:
+            self.speak()
+
+    def speak(self):
+        bad = 0
+        for e in reversed(self.log):
+            if e["who"] != "tutor":
+                if not e.get("bad"):
+                    break
+                bad += 1
+        if bad and bad % 5 == 0:
+            self.listen(f"The model got this tool call wrong {bad} times. Enter to let it try again, /command CMD to change the model: ")
+        try:
+            text, call = split(self.think(self.prompt()))
+        except ModelError as e:
+            show(str(e))
+            self.listen("Enter to try again, /command CMD to change the model: ")
+            return
+        if text:
+            print()
+            show(text)
+        self.add("tutor", text, **({"call": call} if call else {}))
+
+    def hear(self):
+        if self.open_problem():
+            try:
+                text = ""
+                while not text:
+                    text = self.listen("\nYour thinking, or your answer: ", skip=True)
+            except Skip:
+                # LearnHarness records a skipped problem as a conclude call the tutor made.
+                self.add("tutor", "", call={"name": "conclude", "args": {"outcome": "dismissed"}})
+                return self.add("result", TEXTS["conclude"], tool="conclude", args={"outcome": "dismissed"}, wait=True,
+                                view="### Concluded\n\nThe learner skipped this problem.")
+            self.add("learner", f"{TEXTS['thinking']}:\n{text}", view=f"### Learner (notes on the problem)\n\n{text}")
+        elif self.results("problem"):
+            text = self.listen("\nAsk about it, or Enter for the next problem: ")
+            self.add("learner", text or TEXTS["next"], **({} if text else {"view": ""}))
+        else:
+            self.add("learner", self.listen("\nYou, or Enter to go on: ") or "Go on.")
+
+    def side(self, question):
+        """A question on the side. The helper sees the lesson without the answer to what is open."""
+        heads = {"learner": "### Learner\n\n", "tutor": "### Teacher\n\n"}
+        doc = [e["view"] if "view" in e else heads[e["who"]] + e["text"] if e["text"] and e["who"] in heads else "" for e in self.log]
+        if self.shown:
+            doc.append("### OPEN question — the learner has not answered it yet (its answer key is hidden from you)\n\n" + self.shown)
+        if self.open_problem():
+            doc.append("### OPEN problem — the learner is working on it now (its solution is hidden from you)\n\n" + self.open_problem()["statement"])
+        passage = next((e["text"] for e in reversed(self.log) if e["who"] == "tutor" and e["text"]), "")
+        try:
+            answer = self.think("\n\n---\n\n".join([
+                compose("side-chat"), "<lesson>\n" + "\n\n".join(filter(None, doc)) + "\n</lesson>",
+                f"The learner opened this side question on the following passage of the lesson:\n\n<passage>\n{passage}\n</passage>",
+                f"Side question: {question}", "Write only the answer. Do not change files or run commands that change anything."]))
+        except ModelError as e:
+            return show(str(e))
+        show(answer, "  ")
+        self.add("side", "\n\n".join(f"Recorded learner–helper conversation update\n\n{who}:\n{said}\n\nEnd of recorded learner–helper conversation update."
+                                     for who, said in (("Learner", question), ("Helper", answer))),
+                 view=f"### Side question\n\n{question}\n\n### Side answer\n\n{answer}")
+
+    # Tools.
+
+    def act(self, call):
+        name, tools = call["name"], self.tools()
+        if name not in tools:
+            return self.reject(name, [f"there is no tool {name} now, you have: {', '.join(tools)}"])
+        if "error" in call:
+            return self.reject(name, [call["error"]])
+        args = heal(tools[name]["parameters"], call["args"])
+        bad = misfits(tools[name]["parameters"], args) or self.problems(name, args)
+        if bad:
+            return self.reject(name, bad)
+        if name in FILES:
+            print(dim(f"{name} {' '.join(map(str, args.values()))}"))
+            try:
+                return self.add("result", FILES[name][0](**args), tool=name)
+            except (OSError, ValueError, TypeError, re.error) as e:
+                return self.reject(name, [str(e)])
+        if name in ("plan_init", "probe_done", "problem", "conclude"):
+            return getattr(self, "do_" + name)(args)
+        self.question(name, args)
+
+    def reject(self, name, bad):
+        self.add("result", f'Invalid tool input for tool "{name}":\n' + "\n".join(f"- {b}" for b in bad), tool=name, bad=True)
+
+    def problems(self, name, args):
+        out = option_problems(args["options"]) if args.get("options") else []
+        if name in ("probe", "quiz"):
+            out = out or answer_problems(args)
+        if name in ("recall", "explain") and not args["correctAnswer"].strip():
+            out.append("correctAnswer is required — commit to the full correct answer BEFORE posing the question.")
+        if "nodeId" in args and name in ("quiz", "explain"):
+            order = self.plan()[0]
+            if args["nodeId"] not in order:
+                out.append(f'nodeId "{args["nodeId"]}" matches no node in this session\'s plan map. ' + (
+                    f"Copy one of your plan_init slugs exactly ({', '.join(order)})." if order else
+                    "No plan map exists yet — call plan_init before posing quizzes."))
+        if name == "plan_init":
+            out += parse_plan(args["mermaid"])[3]
+        if name == "problem" and self.open_problem():
+            out.append("a problem is already active — call conclude on it before posing the next one")
+        if name == "conclude" and not self.open_problem():
+            out.append("no active problem to conclude — pose one first")
+        return out
+
+    def do_probe_done(self, args):
+        found = args["assessment"]
+        text = "\n\n".join([f"**{s['strand']}**\n{s['assessment']}" for s in found["strands"]] + [found.get("summary", "")]).strip()
+        title("Where you are")
+        show(text)
+        self.add("result", TEXTS["probe_done"], tool="probe_done", view=f"### Assessment\n\n{text}")
+        self.add("learner", TEXTS["handoff"], view="")
+
+    def do_plan_init(self, args):
+        order, names, needs, _ = parse_plan(args["mermaid"])
+        rows = [f"{i}. {names[k]}" + (f" (needs {', '.join(str(order.index(a)+1) for a in needs[k])})" if needs[k] else "")
+                for i, k in enumerate(order, 1)]
+        title("The plan")
+        show("\n".join(rows))
+        self.add("result", json.dumps({"ok": True, "nodeIds": order, "reminder": TEXTS["plan_init"]}, ensure_ascii=False),
+                 tool="plan_init", args=args, view="### The plan\n\n" + "\n".join(rows))
+
+    def do_problem(self, args):
+        title("Problem")
+        show(args["statement"])
+        self.add("result", TEXTS["problem"], tool="problem", args=args, wait=True, view="### Problem\n\n" + args["statement"])
+
+    def do_conclude(self, args):
+        solution = self.open_problem()["modelSolution"]
+        outcome = {"solved": "Solved", "solvedWithHints": "Solved with hints", "movedOn": "Moved on", "surrendered": "Given up"}.get(args["outcome"], "Closed")
+        title(outcome)
+        show(args["verdict"])
+        title("The solution")
+        show(solution)
+        self.add("result", TEXTS["conclude"], tool="conclude", args=args,
+                 view=f"### Concluded\n\n{outcome}. {args['verdict']}\n\n**Solution shown to the learner:** {solution}")
+
+    def question(self, name, args):
+        graded, free = name in ("probe", "quiz"), name in ("recall", "explain")
+        predict, ask = args.get("type") == "predict", name == "ask_user_question"
+        order, names, _, _ = self.plan()
+        out, reading = {"kind": "quiz" if graded else "explain" if free else "ask"}, ""
+        label = "Question" if ask else "Prediction" if predict else "Check" if args.get("type") else "Probe"
+        # A check waits until the reading is done. A prediction comes before the teaching, so it does not.
+        if args.get("type") == "check" or (ask and self.results("quiz", "explain")):
+            try:
+                reading = self.listen("\nCheck your understanding. Your thoughts while reading, or just Enter: ", skip=True)
+            except Skip:
+                return self.skipped(name, args, out)
+        where = (f"{order.index(args['nodeId'])+1} of {len(order)}", names[args["nodeId"]]) if args.get("nodeId") in order else ()
+        title(label, *where)
+        show(args["question"])
+        if args.get("details"):
+            show(args["details"])
+
+        # Choices are shuffled, the same way each time this question is opened. One pick has letters, several have numbers.
+        options, many = [dict(o, at=i) for i, o in enumerate(args.get("options") or [], 1)], bool(args.get("multiSelect"))
+        if graded:
+            random.Random(f"{self.path.stem}:{args['question']}").shuffle(options)
+        marks = [str(i) if many or len(options) > 26 else LETTERS[i-1] for i in range(1, len(options)+1)]
+        lines = [f"{m}. {o['label'].strip()}" + (f" — {o['description']}" if ask and o.get("description") else "") for m, o in zip(marks, options)]
+        if lines:
+            print()
+            show("\n".join(lines))
+        self.shown = "\n\n".join(filter(None, [args["question"], args.get("details"), "\n".join(lines)]))
+        view = [f"### {label} (answered)", self.shown]
+        if options and marks[0] == "A":
+            out["optionOrder"] = {m: o["at"] for m, o in zip(marks, options)}
+        try:
+            self.answer(out, options, marks, many, graded)
+            if graded:
+                right = right_values(args)
+                picked = [options[a["index"]-1] for a in out.get("answers", [])]
+                if not out.get("dontKnow"):
+                    out["correct"] = sorted(value_of(o) for o in picked) == sorted(right)
+                    out["confidence"] = self.confidence()
+                if thinking := self.listen("Your thinking, or Enter: ", skip=True):
+                    out["thinking"] = thinking
+        except Skip:
+            return self.skipped(name, args, out)
+        if reading:
+            out["thinkingWhileReading"] = reading
+
+        if graded:
+            key = "\n".join(line for line, o in zip(lines, options) if value_of(o) in right)
+            print("\n" + (bold("Right.") if out.get("correct") else bold("The answer is:" if out.get("dontKnow") else "Not quite. The answer is:")))
+            if not out.get("correct"):
+                show(key)
+            if not predict:  # the teaching that follows explains a prediction
+                show(args["explanation"])
+            view += [f"Answer: {key}", f"Explanation shown to the learner: {args['explanation']}"]
+        elif free:
+            title("The answer")
+            show(args["correctAnswer"])
+            view.append(f"The teacher's committed answer, shown to the learner: {args['correctAnswer']}")
+        # The model reads the keys in LearnHarness's order.
+        keys = ("kind", "dontKnow", "optionOrder", "answers", "text", "other", "correct", "confidence", "thinking", "thinkingWhileReading")
+        text = json.dumps({k: out[k] for k in keys if k in out}, ensure_ascii=False)
+        self.shown = ""
+        self.add("result", text, tool=name, view="\n\n".join([*view, f"The learner's answer: {text}"]))
+
+    def skipped(self, name, args, out):
+        self.shown = ""
+        self.add("result", json.dumps({"kind": out["kind"], "dismissed": True}), tool=name,
+                 view=f"### Question\n\n{args['question']}\n\nThe learner skipped this question.")
+
+    def answer(self, out, options, marks, many, graded):
+        how = "Numbers, such as 1 3" if many else f"{marks[0]}-{marks[-1]}" if options else "Your answer"
+        how += ", or ? if you don't know: " if graded else ", or your own answer: " if options else ": "
+        while True:
+            text = self.listen("\n" + how, skip=True)
+            words = re.split(r"[\s,]+", text.upper().rstrip(".)")) if text else []
+            if graded and text == "?":
+                out["dontKnow"] = True
+            elif words and options and all(w in marks for w in words) and (many or len(words) == 1):
+                picked = sorted({marks.index(w) for w in words})
+                out["answers"] = [{"index": i+1, "label": options[i]["label"].strip(), **({"letter": marks[i]} if "optionOrder" in out else {})}
+                                  for i in picked]
+            elif text and not graded:
+                out["other" if options else "text"] = text
+            else:
+                if text:
+                    print(dim("Pick from the list, or type ?. Use /side to ask something first."))
+                continue
+            return
+
+    def confidence(self):
+        while True:
+            text = self.listen("How sure are you, 0 to 100? Enter for 50: ", skip=True).rstrip("%")
+            if not text or (text.isdecimal() and int(text) <= 100):
+                return int(text or 50)
+
+    def recap(self):
+        """Where a reopened lesson was."""
+        last = next((e["text"] for e in reversed(self.log) if e["who"] == "tutor" and e["text"]), "")
+        title(self.data["topic"])
+        show(last)
+        if self.open_problem():
+            title("Problem")
+            show(self.open_problem()["statement"])
+
+
+def saved():
+    out = []
+    for path in sorted(STATE.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:9]:
+        try:
+            out.append(Lesson(path, json.loads(path.read_text(encoding="utf-8"))))
+        except (ValueError, KeyError):
+            print(dim(f"Can't read {path}"))
+    return out
+
+
+def start(topic):
+    """Open a saved lesson or begin one."""
+    lessons = [] if topic else saved()
+    if not topic:
+        print(bold("orclearn"))
+        for i, lesson in enumerate(lessons, 1):
+            print(f"  {i}  {clean(lesson.data['topic'])[:60]}" + dim("  practice" if lesson.data["practice"] else ""))
+        print(dim(("A number goes on with that lesson. " if lessons else "") + "/practice TOPIC gives you problems instead of a lesson."))
+    while True:
+        topic = topic or type_in("What do you want to learn? ")
+        word, _, rest = topic.partition(" ")
+        if word == "/quit":
+            raise Quit
+        if word == "/practice" and rest.strip():
+            return Lesson.new(rest.strip(), True)
+        if topic.isdecimal() and 1 <= int(topic) <= len(lessons):
+            lessons[int(topic)-1].recap()
+            return lessons[int(topic)-1]
+        if topic and not topic.startswith("/") and not topic.isdecimal():
+            return Lesson.new(topic, False)
+        if topic:
+            print(dim("Type a topic, a number from the list, /practice TOPIC or /quit."))
+        topic = ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="A tutor in the terminal. /help inside a lesson lists its commands.")
+    ap.add_argument("--command", default=os.environ.get("ORCLEARN_COMMAND"), help="runs the model: prompt on stdin, reply on stdout")
+    ap.add_argument("topic", nargs="*", help="what you want to learn, or /practice and a topic")
+    args = ap.parse_args()
+    if not args.command:
+        sys.exit(NEEDS)
+    try:
+        lesson = start(" ".join(args.topic))
+        lesson.command = args.command
+        while True:
+            lesson.step()
+    except (Quit, KeyboardInterrupt):
+        print("Saved. Open orclearn again to go on.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,413 @@
+{
+ "tools": {
+  "probe": {
+   "description": "Ask the learner a GRADED question with a known correct answer, then instantly grade and give feedback. Unlike ask_user_question (which collects preferences/decisions with no right answer), probe always has a correct answer supplied by you, marks the learner's selection right/wrong, reveals the correct answer, and can show an explanation. Options-only: single-select or multi-select, plus an automatic 'I don't know' choice so the learner can signal a genuine gap instead of guessing. An always-present optional thinking field lets the learner attach his reasoning to ANY answer; it reaches you only when non-empty. No free-text answers — for non-graded questions use ask_user_question instead. When single-select options are lettered, the result’s `optionOrder` maps each displayed letter to its one-based position in your original `options` array, and each selected answer includes its displayed `letter`. \nExample arguments — copy the escaping exactly: inside JSON strings a LaTeX backslash is \\\\ and a newline is \\n.\n```json\n{\n  \"question\": \"A signal is $y=\\\\sin(2x)$ and $\\\\frac{dx}{dt}=3$. What is $\\\\frac{dy}{dt}$?\",\n  \"options\": [\n    {\n      \"label\": \"$6\\\\cos(2x)$\",\n      \"value\": \"a\"\n    },\n    {\n      \"label\": \"$2\\\\cos(2x)$\",\n      \"value\": \"b\"\n    },\n    {\n      \"label\": \"$3\\\\cos(2x)$\",\n      \"value\": \"c\"\n    }\n  ],\n  \"explanation\": \"The phase changes twice as fast as $x$; multiply by the sine's slope:\\n$$\\n\\\\frac{dy}{dt}=\\\\cos(2x)\\\\cdot2\\\\cdot3=6\\\\cos(2x)\\n$$\",\n  \"correctAnswer\": \"a\"\n}\n```",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "question": {
+      "type": "string",
+      "description": "The single quiz question to ask."
+     },
+     "options": {
+      "type": "array",
+      "minItems": 2,
+      "description": "REQUIRED. The answer options (2 or more) as a JSON ARRAY of option objects — never a JSON-encoded string. Options only — there is no free-text mode. Give each option a stable `value`; you reference the correct one by that value in correctAnswer. Never add your own 'I don't know' option — that choice is added for you.",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string",
+         "description": "Display label for the answer option — a bare claim, no reasoning"
+        },
+        "value": {
+         "type": "string",
+         "description": "Optional machine-readable value returned for the option. Defaults to the label."
+        }
+       },
+       "required": [
+        "label"
+       ]
+      }
+     },
+     "multiSelect": {
+      "type": "boolean",
+      "description": "Set to true when more than one option is correct and the learner must select all of them."
+     },
+     "explanation": {
+      "type": "string",
+      "description": "REQUIRED. Explanation revealed AFTER the learner answers (shown whether they got it right or wrong). Use it to reinforce why the correct answer is correct. It is written BEFORE correctAnswer by design: reason it out first, then commit the answer the reasoning supports."
+     },
+     "correctAnswer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "REQUIRED. The correct answer as the option value(s) — the `value` field of the option you intend. Single-select: a single string (e.g. \"mercury\"). Multi-select: an array of strings (e.g. [\"belize\", \"niue\"]); the learner is only correct if their selection matches this set exactly. Always pass the value, not a position number — this is self-checking and prevents miscounting. A value that matches no option fails validation and the call is returned to you to fix."
+     },
+     "details": {
+      "type": "string",
+      "description": "Optional extra context or instructions shown under the question."
+     }
+    },
+    "required": [
+     "question",
+     "options",
+     "explanation",
+     "correctAnswer"
+    ]
+   }
+  },
+  "recall": {
+   "description": "Ask the learner to EXPLAIN something in his own words — a graded check with NO options: he types a free-text answer. Unlike ask_user_question (no right answer), recall always has one. THE COMMITMENT RULE: correctAnswer is the FULL correct answer in your own words, reasoning included, COMMITTED before he ever sees the question. When his answer returns, grade it strictly against the commitment — never revise it after seeing his words. He sees the committed answer on submit. ",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "question": {
+      "type": "string",
+      "description": "The single question to ask."
+     },
+     "correctAnswer": {
+      "type": "string",
+      "description": "REQUIRED. The full correct answer in your own words, reasoning included — COMMITTED before the learner ever sees the question. The commitment is immutable: when his answer returns, grade it strictly against this text — never revise the commitment after seeing his words, and never mark a wrong answer right to be kind. It is shown to him on submit; your next reply grades the nuance of what he wrote."
+     },
+     "details": {
+      "type": "string",
+      "description": "Optional extra context or instructions shown under the question."
+     }
+    },
+    "required": [
+     "question",
+     "correctAnswer"
+    ]
+   }
+  },
+  "ask_user_question": {
+   "description": "Ask the learner a single question. NOT graded — there is no correct answer. Use when requirements are ambiguous, preferences are needed, a decision would materially affect the lesson, or you need an open-ended response. When single-select options are lettered, the result’s `optionOrder` maps each displayed letter to its one-based position in your original `options` array, and each selected answer includes its displayed `letter`.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "question": {
+      "type": "string",
+      "description": "The single question to ask the learner."
+     },
+     "details": {
+      "type": "string",
+      "description": "Optional extra context or instructions shown under the question."
+     },
+     "options": {
+      "type": "array",
+      "minItems": 2,
+      "description": "Optional multiple-choice options. Omit for free-form text input. The learner can always choose 'Other' and type a custom answer when options are provided.",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string",
+         "description": "Display label for the answer option — a bare claim, no reasoning"
+        },
+        "value": {
+         "type": "string",
+         "description": "Optional machine-readable value returned for the option. Defaults to the label."
+        },
+        "description": {
+         "type": "string",
+         "description": "Optional extra detail shown below the option"
+        }
+       },
+       "required": [
+        "label"
+       ]
+      }
+     },
+     "multiSelect": {
+      "type": "boolean",
+      "description": "Set to true to allow multiple answers to the same question."
+     }
+    },
+    "required": [
+     "question"
+    ]
+   }
+  },
+  "probe_done": {
+   "description": "Conclude the probing phase and hand off to the teaching phase. Call this ONCE, when the learner's goal is clear and the evidence about their understanding is sufficient to choose a starting point and plan a path. A topic request alone isn't that evidence. The input IS the learner assessment: for the strands the lesson depends on, report what the learner can reason from, how they connect the ideas, where their reasoning ran out, and what still needs checking. Report bounds supported by the evidence; don't force a miss once the learner has demonstrated what the lesson needs. The assessment streams to the learner live and becomes the handoff artifact the teacher plans from. Refused while a question is still open, and after the probe is already concluded. Calling it cleanly ends your turn immediately and hands off to the teaching phase — do not send a duplicate closing summary.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "assessment": {
+      "type": "object",
+      "description": "The learner assessment — the probe's distilled output.",
+      "properties": {
+       "strands": {
+        "type": "array",
+        "minItems": 1,
+        "description": "The strands the lesson depends on, with what the evidence shows and what still needs checking.",
+        "items": {
+         "type": "object",
+         "properties": {
+          "strand": {
+           "type": "string",
+           "description": "The dependency strand (e.g. 'the derivative as a limit') — a name the plan can hang a node on."
+          },
+          "assessment": {
+           "type": "string",
+           "description": "Describe what the learner reliably reasons from (the floor) and where their reasoning runs out (the ceiling), as supported by the evidence. Include relevant misconceptions and distinguish untested bounds from observed gaps."
+          }
+         },
+         "required": [
+          "strand",
+          "assessment"
+         ]
+        }
+       },
+       "summary": {
+        "type": "string",
+        "description": "Optional overall synthesis: the learner's goal and where teaching should start."
+       }
+      },
+      "required": [
+       "strands"
+      ]
+     }
+    },
+    "required": [
+     "assessment"
+    ]
+   }
+  },
+  "plan_init": {
+   "description": "Write or REWRITE this session's plan map — the dependency graph the learner follows live in the plan window. Call once right after the probe concludes, to present the map; re-call whenever the map is wrong (the new block replaces the old tree). A mermaid graph block (any direction): one node per line (`slug[Short Title]` — slugs are permanent lowercase ids: a-z, 0-9, hyphens/underscores), `-->` edges meaning 'from must be understood before to' (chains fine). 5–15 nodes: a map, not a syllabus — one reasoning step per node, compress. Every check you fire names the node it assesses via `nodeId`; where the lesson stands derives from those tags.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "mermaid": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A mermaid graph block (any direction), e.g.:\ngraph TD\n  primitives[Number primitives] --> operators[Arithmetic operators] --> expressions[Evaluating expressions]\nThe only strict rule: ids are permanent lowercase slugs (a-z, 0-9, hyphens/underscores) — checks reference them via nodeId. Titles are free single-line text; `-->` means 'from = prerequisite' (chains fine); no subgraphs, styles, or classes."
+     }
+    },
+    "required": [
+     "mermaid"
+    ]
+   }
+  },
+  "quiz": {
+   "description": "Ask the learner a GRADED question with a known correct answer, then instantly grade and give feedback. Unlike ask_user_question (which collects preferences/decisions with no right answer), quiz always has a correct answer supplied by you, marks the learner's selection right/wrong, reveals the correct answer, and can show an explanation. Options-only: single-select or multi-select, plus an automatic 'I don't know' choice so the learner can signal a genuine gap instead of guessing. An always-present optional thinking field lets the learner attach his reasoning to ANY answer; it reaches you only when non-empty. No free-text answers — for non-graded questions use ask_user_question instead. When single-select options are lettered, the result’s `optionOrder` maps each displayed letter to its one-based position in your original `options` array, and each selected answer includes its displayed `letter`. Every call declares `type` — the question's role in the teaching cycle; the field's own description says when each kind fires. Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. For off-map checks use ask_user_question. \nExample arguments — copy the escaping exactly: inside JSON strings a LaTeX backslash is \\\\ and a newline is \\n.\n```json\n{\n  \"type\": \"check\",\n  \"nodeId\": \"chain-rule\",\n  \"question\": \"A signal is $y=\\\\sin(2x)$ and $\\\\frac{dx}{dt}=3$. What is $\\\\frac{dy}{dt}$?\",\n  \"options\": [\n    {\n      \"label\": \"$6\\\\cos(2x)$\",\n      \"value\": \"a\"\n    },\n    {\n      \"label\": \"$2\\\\cos(2x)$\",\n      \"value\": \"b\"\n    },\n    {\n      \"label\": \"$3\\\\cos(2x)$\",\n      \"value\": \"c\"\n    }\n  ],\n  \"explanation\": \"The phase changes twice as fast as $x$; multiply by the sine's slope:\\n$$\\n\\\\frac{dy}{dt}=\\\\cos(2x)\\\\cdot2\\\\cdot3=6\\\\cos(2x)\\n$$\",\n  \"correctAnswer\": \"a\"\n}\n``` The example's nodeId is illustrative — copy an exact id from this session's plan_init.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "enum": [
+       "predict",
+       "check"
+      ],
+      "description": "REQUIRED — the question's role in the teaching cycle, as a bare word (no quotes): predict = posed BEFORE you teach the step (arrives open, never collapsed); check = posed AFTER the step's teaching is complete (arrives collapsed behind the Check your understanding reveal)."
+     },
+     "nodeId": {
+      "type": "string",
+      "description": "REQUIRED plan-tree node id this question is about — must EXACTLY match one of this session's plan_init node slugs (validated at call time; a mismatched id is rejected back to you). The lesson's position on the map derives from these tags (the node the latest tagged question is about is where the map stands; earlier ones count as visited). A node takes as many questions as it deserves: stay on one node for as many turns as the understanding needs — one reasoning step at a time, never rush forward. For off-map checks use ask_user_question."
+     },
+     "question": {
+      "type": "string",
+      "description": "The single quiz question to ask."
+     },
+     "options": {
+      "type": "array",
+      "minItems": 2,
+      "description": "REQUIRED. The answer options (2 or more) as a JSON ARRAY of option objects — never a JSON-encoded string. Options only — there is no free-text mode. Give each option a stable `value`; you reference the correct one by that value in correctAnswer. Never add your own 'I don't know' option — that choice is added for you.",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string",
+         "description": "Display label for the answer option — a bare claim, no reasoning"
+        },
+        "value": {
+         "type": "string",
+         "description": "Optional machine-readable value returned for the option. Defaults to the label."
+        }
+       },
+       "required": [
+        "label"
+       ]
+      }
+     },
+     "multiSelect": {
+      "type": "boolean",
+      "description": "Set to true when more than one option is correct and the learner must select all of them."
+     },
+     "explanation": {
+      "type": "string",
+      "description": "REQUIRED. Explanation revealed AFTER the learner answers (shown whether they got it right or wrong). Use it to reinforce why the correct answer is correct. It is written BEFORE correctAnswer by design: reason it out first, then commit the answer the reasoning supports."
+     },
+     "correctAnswer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "REQUIRED. The correct answer as the option value(s) — the `value` field of the option you intend. Single-select: a single string (e.g. \"mercury\"). Multi-select: an array of strings (e.g. [\"belize\", \"niue\"]); the learner is only correct if their selection matches this set exactly. Always pass the value, not a position number — this is self-checking and prevents miscounting. A value that matches no option fails validation and the call is returned to you to fix."
+     },
+     "details": {
+      "type": "string",
+      "description": "Optional extra context or instructions shown under the question."
+     }
+    },
+    "required": [
+     "type",
+     "nodeId",
+     "question",
+     "options",
+     "explanation",
+     "correctAnswer"
+    ]
+   }
+  },
+  "explain": {
+   "description": "Ask the learner to EXPLAIN something in his own words — a graded check with NO options: he types a free-text answer. Unlike ask_user_question (no right answer), explain always has one. THE COMMITMENT RULE: correctAnswer is the FULL correct answer in your own words, reasoning included, COMMITTED before he ever sees the question. When his answer returns, grade it strictly against the commitment — never revise it after seeing his words. He sees the committed answer on submit. Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. ",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "enum": [
+       "predict",
+       "check"
+      ],
+      "description": "REQUIRED — the question's role in the teaching cycle, as a bare word (no quotes): predict = posed BEFORE you teach the step (arrives open, never collapsed); check = posed AFTER the step's teaching is complete (arrives collapsed behind the Check your understanding reveal)."
+     },
+     "nodeId": {
+      "type": "string",
+      "description": "REQUIRED plan-tree node id this question is about — must EXACTLY match one of this session's plan_init node slugs (validated at call time; a mismatched id is rejected back to you). The lesson's position on the map derives from these tags (the node the latest tagged question is about is where the map stands; earlier ones count as visited). A node takes as many questions as it deserves: stay on one node for as many turns as the understanding needs — one reasoning step at a time, never rush forward. For off-map checks use ask_user_question."
+     },
+     "question": {
+      "type": "string",
+      "description": "The single question to ask."
+     },
+     "correctAnswer": {
+      "type": "string",
+      "description": "REQUIRED. The full correct answer in your own words, reasoning included — COMMITTED before the learner ever sees the question. The commitment is immutable: when his answer returns, grade it strictly against this text — never revise the commitment after seeing his words, and never mark a wrong answer right to be kind. It is shown to him on submit; your next reply grades the nuance of what he wrote."
+     },
+     "details": {
+      "type": "string",
+      "description": "Optional extra context or instructions shown under the question."
+     }
+    },
+    "required": [
+     "type",
+     "nodeId",
+     "question",
+     "correctAnswer"
+    ]
+   }
+  },
+  "problem": {
+   "description": "Pose one practice problem. Ends the turn — the learner works in the thinking field; their thinking traces and answer commits arrive back as labeled messages. The modelSolution rides this call's arguments and stays hidden from the learner until you conclude (conclude shows it verbatim — the reveal needs no new field). Only one problem may be active — conclude it before posing the next.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "statement": {
+      "type": "string",
+      "description": "REQUIRED — the problem as the learner sees it (markdown + LaTeX). Must be self-contained and solvable from the session's material. NEVER announces the target proposition."
+     },
+     "mode": {
+      "enum": [
+       "recall",
+       "discrimination",
+       "composition"
+      ],
+      "description": "REQUIRED — the demand mode: recall, discrimination, or composition (bare words, no quotes)."
+     },
+     "modelSolution": {
+      "type": "string",
+      "description": "REQUIRED — the full solution, moves in order, committed BEFORE the learner sees the problem. This IS the reveal — conclude shows it verbatim; never re-author it."
+     }
+    },
+    "required": [
+     "statement",
+     "mode",
+     "modelSolution"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "conclude": {
+   "description": "Conclude the active problem: records the outcome + verdict, reveals the committed solution, and frees the learner's composer. After the result, say your closing words about the learner's work if useful, then END YOUR TURN — no further tool calls. The next problem is NEVER posed here: it waits for the learner's explicit go-ahead (a *Next problem* message, or their own words asking for the next one). Between problems, answer their questions about the concluded one. Nothing may conclude unless a problem is active.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "outcome": {
+      "enum": [
+       "solved",
+       "solvedWithHints",
+       "movedOn",
+       "surrendered",
+       "dismissed"
+      ],
+      "description": "REQUIRED — the outcome: solved, solvedWithHints, movedOn, or surrendered — bare words, no quotes (dismissed is synthesized, never yours)."
+     },
+     "verdict": {
+      "type": "string",
+      "description": "REQUIRED — the plain-language verdict: what was credited, where it broke. On a wrong answer: localize the break, do NOT give the correction."
+     },
+     "rung": {
+      "enum": [
+       "R0",
+       "R1",
+       "R2",
+       "R3",
+       "R4",
+       "R5",
+       null
+      ],
+      "description": "REQUIRED — the hint-ladder rung the problem needed: R0 through R5, or null = no hint was given (bare, no quotes)."
+     },
+     "missClass": {
+      "enum": [
+       "cue",
+       "discrimination",
+       "execution",
+       "careless",
+       "structural",
+       null
+      ],
+      "description": "REQUIRED — the miss classification: cue, discrimination, execution, careless, or structural — or null = no miss (bare, no quotes)."
+     },
+     "retest": {
+      "type": "boolean",
+      "description": "REQUIRED — true marks the problem for a fresh-surface retest before the session ends."
+     }
+    },
+    "required": [
+     "outcome",
+     "verdict",
+     "rung",
+     "missClass",
+     "retest"
+    ]
+   }
+  }
+ },
+ "texts": {
+  "handoff": "Next: plan the full teaching arc from my current understanding to the goal understanding. Apply the teaching methodology in your system prompt, and find the optimal way to teach me this. Find the unconditional truths, plan the motivated derivations/discoveries, so every reasoning step has to land as obviously true. Take your time here and really think this through. When it's genuinely reasoned out, call plan_init and present the plan; I'll accept it or ask for changes.",
+  "probe_done": "Assessment recorded — it is shown to the learner now and the teacher plans from it. The turn ends here; the teaching phase takes over from here.",
+  "plan_init": "These are the plan's node ids — the only valid nodeId values for every quiz and explain call from here on. Reference them exactly.",
+  "problem": "Problem posed — the turn ends here; the learner's thinking traces and answer commits arrive as labeled messages.",
+  "conclude": "Problem concluded. Say your closing words about the learner's work if useful, then END YOUR TURN — no further tool calls. The next problem is NEVER posed here: it waits for the learner's explicit go-ahead (a *Next problem* message, or their own words asking for the next one). Between problems, answer their questions about the concluded one.",
+  "next": "[NEXT PROBLEM] — the learner's explicit go-ahead: pose the next problem now per the selection rules, or wrap the session in text if the arc is complete.",
+  "thinking": "Your thinking"
+ }
+}
