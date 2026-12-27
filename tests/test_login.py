@@ -4,7 +4,6 @@ Two homes in one folder stand in for the laptop and the server. orc, its scripts
 Git are real. Only ssh, sudo, systemd and the agents are fake.
 """
 import json
-import os
 from pathlib import Path
 import shlex
 import shutil
@@ -14,7 +13,6 @@ import tempfile
 import unittest
 
 Orc = Path(sys.argv.pop(1)).resolve()
-ROOT = Path(__file__).resolve().parents[1]
 SERVER = "me@server.test"
 BASICS = ("bash sh env cat cut grep sed awk mkdir ln touch date install chmod mv cp rm rmdir mktemp dirname basename "
           "realpath readlink nproc sleep id tr head tail tar python3 git tmux stat sort uname wc cmp test true "

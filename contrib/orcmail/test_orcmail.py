@@ -861,6 +861,16 @@ class Screen(unittest.TestCase):
         self.tmux("resize-window", "-t", "m", "-x", "60", "-y", "20")
         self.see("line 300.", "the end")
 
+    def test_a_smaller_window_goes_back_to_the_list(self):
+        self.sh(ORC, "run", "Count")
+        p = subprocess.Popen([ORC, "worker", "--once", "--", "bash", "-c", "echo step one; sleep 30"],
+                             env=self.env, cwd=self.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.terminate(), p.wait(20)))
+        self.open((160, 30))
+        self.see("Count", "step one", "live")
+        self.tmux("resize-window", "-t", "m", "-x", "90", "-y", "20")
+        self.see("Archive", "1  Count", "enter read", gone=("step one",))
+
     def test_a_failed_job_shows_the_end_of_its_output(self):
         self.job("Break", "seq -f 'step %g.' 100; echo 'No such module' >&2; exit 4")
         self.open()

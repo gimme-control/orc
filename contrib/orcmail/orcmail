@@ -34,7 +34,7 @@ MAIL = Path(os.environ.get("ORCMAIL_HOME") or HOME/".local/state/orcmail")
 EVERY = 5  # seconds between refreshes
 WIDE = 130  # columns from which the report is beside the list
 AWAY = 600  # seconds until a chat you left is let go. Its agent goes on, and orc ends one that nobody visits.
-NEEDS = {"blocked": 0, "review": 1, "failed": 2, "lost": 3}
+NEEDS = {"blocked", "review", "failed", "lost"}
 BUSY = {"running", "stopping", "queued"}
 WORDS = {"blocked": "asks you", "review": "to merge", "running": "working", "completed": "done"}
 INBOX = "asks you", "to merge", "answered", "failed", "lost"  # in this order
@@ -579,6 +579,8 @@ class App:
     def settle(self):
         """Get what the thread on the screen needs: its report, or what it does while it works."""
         job = self.job()
+        if not self.reading and not self.wide:
+            self.unwatch()  # the window became smaller
         if not job or not (self.reading or self.wide and time.time() - self.pressed > .2):
             return
         self.look_up(job)
@@ -617,7 +619,7 @@ class App:
                 self.put(y, side - 1, "│", self.dim)
             self.area = side + 1, w - side - 1
             self.draw_job(room, w - side - 1)
-        elif self.reading or self.view:
+        elif self.reading:
             self.draw_job(room, w)
         else:
             self.draw_list(room, w)
