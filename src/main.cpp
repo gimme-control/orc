@@ -226,6 +226,7 @@ int submit(Call &k) {
   p["machine"] = o.get("--machine");
   p["request_id"] = o.get("--request-id");
   p["tags"] = o.get("--requires");
+  p["parent"] = o.get("--parent");
   p["private"] = o.flag("--private") ? "1" : "0";
   const auto base = o.get("--base", "HEAD");
   p["prompt"] = chat && o.args.empty() && o.cmd.empty() ? "" : text(o);

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""orcmail: read and answer your agents like mail. Tab goes to your chats, and called orcchat it starts there.
+"""orcmail: read and answer your agents like mail.
 
-It only runs orc commands. The one thing it reads by itself is orc's list of your
-project folders, because orc has no command for that.
+Everything is a thread: a job with all your replies, or a chat. It only runs orc commands. The one
+thing it reads by itself is orc's list of your project folders, because orc has no command for that.
 
 It runs in a tmux of its own. The list is the first window, and a chat you open gets a
 window behind it that stays open, so going in and out takes no time.
@@ -13,7 +13,6 @@ import itertools
 import json
 import os
 from pathlib import Path
-import pwd
 import queue
 import re
 import select
@@ -38,12 +37,11 @@ AWAY = 600  # seconds until a chat you left is let go. Its agent goes on, and or
 NEEDS = {"blocked": 0, "review": 1, "failed": 2, "lost": 3}
 BUSY = {"running", "stopping", "queued"}
 WORDS = {"blocked": "asks you", "review": "to merge", "running": "working", "completed": "done"}
-TABS = "Mail", "Chats", "Archive"
 INBOX = "asks you", "to merge", "answered", "failed", "lost"  # in this order
-TRY = "Your project with this merged, to try it"
-CONTINUES = "\n\n---\nThis continues earlier job {}."  # what orc writes below a reply. It keeps a piece of work in one line.
-CHAT = {"running": "active", "queued": "waiting"}  # else idle: no agent runs there
-COLORS = {"asks you": "yellow", "your turn": "yellow", "failed": "red", "lost": "red", "working": "green"}
+EARLIER = "\n\n---\nThis continues earlier job "  # below a reply orc tells the agent what was before
+MOST = 3000  # lines of a diff
+CHAT = {"running": "open", "queued": "waiting", "completed": "closed"}  # else idle: no agent runs there
+COLORS = {"asks you": "yellow", "open": "green", "failed": "red", "lost": "red", "working": "green"}
 
 
 # Text. Everything an agent wrote goes through clean() before it reaches the terminal.
@@ -125,7 +123,7 @@ def title(job):
 
 def task(job):
     """What you wrote, without what orc adds to a reply."""
-    return clean(job.get("prompt", "")).split(CONTINUES.split("{")[0])[0].strip()
+    return clean(job.get("prompt", "")).split(EARLIER)[0].strip()
 
 
 def said_first(screen):
@@ -134,13 +132,31 @@ def said_first(screen):
     return next((text for text in signs[:-1] if text and not text.startswith("/")), "")
 
 
-def choosing(screen):
-    """An agent shows a few answers and waits until you pick one, such as whether it may use the folder."""
-    signs = [n for n, line in enumerate(screen) if re.match(r"[\s│]*[>❯›](\s|$)", line)]
-    line, others = (screen[signs[-1]], screen[:signs[-1]] + screen[signs[-1] + 1:]) if signs else ("", [])
-    if re.match(r"[\s│]*[>❯›]\s+\d+[.)]\s", line):
-        return any(re.match(r"[\s│]*\d+[.)]\s", other) for other in others)
-    return bool(re.search(r"[>❯›]\s+\S", line)) and any(re.search(r"\benter\b.*\besc\b", other, re.I) for other in screen[signs[-1]:])
+def kind(job):
+    return "chat" if job.get("policy") == "chat" else "job"
+
+
+def talks(job):
+    """You talk to its agent yourself: a chat, or a job you took over."""
+    return kind(job) == "chat" or job["status"] in BUSY and job.get("interactive") == "1"
+
+
+def changes(text):
+    """A diff to read: what it comes to, and its lines as (text, color)."""
+    files, plus, minus, lines, inside = 0, 0, 0, [], False
+    for line in clean(text).split("\n"):
+        if line.startswith("diff --git "):
+            files, inside = files + 1, False
+            lines += [("", "")]*(files > 1) + [(line.rpartition(" b/")[2], "bold")]
+        elif line.startswith("@@"):
+            inside = True
+            lines.append((line, "dim"))
+        elif inside:
+            plus, minus = plus + line.startswith("+"), minus + line.startswith("-")
+            lines.append((line, {"+": "green", "-": "red"}.get(line[:1], "")))
+        elif line.startswith(("new ", "deleted ", "old ", "rename ", "Binary ")):
+            lines.append((line, "dim"))
+    return f"{files} file{'s'*(files != 1)} changed, +{plus} -{minus}" if files else "", lines
 
 
 def report(job):
@@ -172,7 +188,8 @@ class Box:
         self.text, self.at, self.room = "", 0, 80
         self.about = ""  # what a reply is about
         self.done = lambda: None  # called when you are through with it
-        self.field = "text"  # or who, model, project: what the keys change
+        self.field = "text"  # or kind, who, model, project: what the keys change
+        self.kind = "job"  # or chat, for something new
 
     def edit(self, c):
         t, at = self.text, self.at
@@ -266,14 +283,15 @@ def tmux(*args):
     return subprocess.run(["tmux", *args], capture_output=True, text=True, errors="replace")
 
 
-def start(name):
+def start():
     """Run orcmail in a tmux of its own, which is gone when you quit or close the terminal."""
     signal.signal(signal.SIGHUP, lambda *_: None)  # tmux ends by itself then, and we still clean up
     with tempfile.TemporaryDirectory(prefix="orcmail-") as tmp:
         setup = """start-server ; set -g prefix None ; set -g status off ; set -g destroy-unattached on ; set -s escape-time 0
                    set -g default-shell /bin/sh ; set -g pane-active-border-style dim ; set -g default-terminal tmux-256color ; set -as terminal-features ,*:RGB
-                   bind -n C-q if -F '#{@chat}' 'select-window -t :0' 'if -F "#{window_index}" kill-window' """
-        inside = shlex.join([sys.executable, os.path.abspath(__file__), "--inside", "orcchat" if name == "orcchat" else "orcmail"])
+                   set -g pane-border-format " #[nodim,bold]#{@title}#[nobold,dim]#[align=right] #[nodim,fg=yellow]#{@mail}#[default,dim]ctrl-q back "
+                   bind -n C-q select-window -t :0 """
+        inside = shlex.join([sys.executable, os.path.abspath(__file__), "--inside"])
         p = subprocess.run(["tmux", "-S", f"{tmp}/tmux", "-f", "/dev/null", *shlex.split(setup.replace("\n", " ; ")),
                             ";", "new-session", f"exec {inside} 2>{tmp}/error"],
                            env={k: v for k, v in os.environ.items() if k != "TMUX"})
@@ -285,12 +303,12 @@ def start(name):
     print("\x1b[A\x1b[2K", end="")  # tmux says that it exited
 
 
-KEYS = [("enter", "read a job, open a chat"), ("ctrl-q", "back from a chat. It stays open"), ("tab", "jobs, chats or the archive"),
-        ("n", "new job"), ("c", "new chat"), ("r", "reply: answers a question, or goes on with a finished job"),
-        ("d", "what it changed"), ("t", "try it in a copy of your project, before you merge"), ("w", "what it does and did, or its report again. G is live again"), ("m", "merge"),
-        ("e", "to the archive. A job with changes is closed without merging"), ("a", "take over a job and talk to its agent"),
-        ("s", "stop"), ("p", "one project after the other, or all"), ("u", "check now"), ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
+KEYS = [("enter", "open a thread. Once more, and you talk to its agent"), ("ctrl-q", "back from a chat. It stays open"), ("n", "new job or chat"),
+        ("r", "reply: answers a question, or goes on with a finished job"), ("m", "merge"),
+        ("e", "end it: stops what works, and puts away what is over. A job with changes is closed without merging"),
+        ("tab", "the archive, and back"), ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
 
+KINDS = {"job": ("start", "What should the agent do? It starts from your last commit."), "chat": ("open", "Your first message, or only enter.")}
 ENTER = "\r", curses.KEY_ENTER
 ERASE = "\x7f", "\b", curses.KEY_BACKSPACE
 OPENING = "Opening..."
@@ -299,29 +317,28 @@ BACK = "q", "\x1b", "\x03", curses.KEY_LEFT, "h"
 
 
 class App:
-    def __init__(self, chats=False):
+    def __init__(self):
         self.projects = projects()
         cache = load("cache.json")
-        self.project = None  # all projects
         self.jobs = {p: j for p, j in cache.get("jobs", {}).items() if p in self.projects}
         self.seen = load("seen.json")
         self.since = self.seen.setdefault("since", int(time.time()))  # what ended before you had orcmail is not mail
         self.drafts = load("drafts.json")
         self.stamp = cache.get("time", 0)
         self.workers = cache.get("workers", {})
-        # The last choice: agent, machine, model. And of each agent the last model
-        self.picks = {"job": ["", "", ""], "chat": ["", "", ""], "models": {}, **cache.get("picks", {})}
+        # The last choice, of which NEW is [agent, machine, model]. And of each agent the last model
+        self.picks = {"kind": "job", "new": ["", "", ""], "models": {}, **cache.get("picks", {})}
         self.errors, self.details = {}, {}
         self.online = None  # not known until orc answers
         self.loading, self.last = 0, 0  # answers to wait for, and when we asked
         self.changed = 0  # when we last changed something ourselves
-        self.tab, self.sel, self.place, self.top, self.touched = "Chats" if chats else "Mail", None, 0, 0, False
-        self.left = {}  # where you left the other lists: the cursor and the top
+        self.archive, self.sel, self.place, self.top, self.touched = False, None, 0, 0, False
+        self.left = None, 0  # where you left the other list: the cursor and the top
         self.wide, self.area = False, (0, 80)
-        self.reading, self.scroll, self.follow = False, 0, False  # the keys move the report, not the list
-        self.view = None  # the output of a job, in place of its report
+        self.reading, self.scroll, self.follow = False, 0, False  # the keys move the thread, not the list
+        self.view = None  # the output of a job that works, in place of its report
+        self.paper = None  # the lines of the thread on the screen
         self.windows = {}  # the chats that are open behind the list
-        self.tries = {}  # the terminals in which you try something
         self.known = cache.get("chats", {})  # of each chat its name, and what was last on its screen
         self.box, self.sending = None, set()  # what you are writing, and the drafts on their way
         self.message, self.ask, self.busy, self.help = "", None, "", False
@@ -329,7 +346,7 @@ class App:
         self.inbox = queue.SimpleQueue()
         self.wake_r, self.wake_w = os.pipe()
         os.set_blocking(self.wake_w, False)
-        self.work, self.talks, self.chains = [], [], {}
+        self.threads, self.chains = [], {}
         self.arrange()
 
     # Work in the background, so a slow network never blocks a key
@@ -379,10 +396,10 @@ class App:
             for j in new:
                 if before.get(j["id"]) != j["status"]:
                     self.details.pop((project, j["id"]), None)
-            mail = {self.row(j) for j in self.work if self.needs(j)}
+            mail = {self.row(j) for j in self.threads if self.needs(j)}
             self.jobs[project] = new
             self.arrange()
-            if self.stamp and {self.row(j) for j in self.work if self.needs(j)} - mail:
+            if self.stamp and {self.row(j) for j in self.threads if self.needs(j)} - mail:
                 curses.beep()
             self.stamp = time.time()
         if not error or len(self.errors) >= len(self.projects):
@@ -414,50 +431,31 @@ class App:
 
     # The list
 
-    def filter_project(self):
-        choices = [None, *sorted(self.projects)]
-        self.project = choices[(choices.index(self.project) + 1) % len(choices)]
-        self.sel, self.top = None, 0
-        self.arrange()
+    def turn(self, archive):
+        """To the other list, where you left it."""
+        if archive != self.archive:
+            self.leave()
+            self.left, (self.sel, self.top) = (self.sel, self.top), self.left
+            self.archive, self.place = archive, 0
+            self.arrange()
 
-    def turn(self, tab):
-        """To another list, where you left it."""
-        self.leave()
-        self.left[self.tab] = self.sel, self.top
-        self.tab, (self.sel, self.top) = tab, self.left.get(tab, (None, 0))
-        self.place = 0
-        self.arrange()
-
-    def show(self, tab, row):
-        self.turn(tab)
+    def show(self, row):
+        """It is in the first list now, so go there."""
+        self.turn(False)
         self.sel, self.touched = row, True
         self.arrange()
 
-    def beside(self, step=1):
-        return TABS[(TABS.index(self.tab) + step) % len(TABS)]
-
     def arrange(self):
-        if self.project not in self.projects:
-            self.project = None
         self.link()
-        # Jobs by what they need from you, and chats by project. What is over is in the archive.
-        jobs, chats = ([j for j in some if self.project in (None, j["project"])] for some in (self.work, self.talks))
-        over = [j for j in chats if j["status"] == "completed" and self.key(j) not in self.windows]
-        if self.tab == "Mail":
-            groups = {"Inbox": [j for j in jobs if self.needs(j)], "Working": [j for j in jobs if j["status"] in BUSY]}
-        elif self.tab == "Chats":  # the project of the newest one first
-            groups = {}
-            for j in sorted(chats, key=self.time, reverse=True):
-                if j not in over:
-                    groups.setdefault(j["project"], []).append(j)
-        else:
-            groups = {"Jobs": [j for j in jobs if not self.needs(j) and j["status"] not in BUSY], "Chats": over}
+        self.paper = None
+        groups = {"Needs you": [], "Open": [], "": []}
+        for j in self.threads:
+            groups["Needs you" if self.needs(j) else "Open" if j["status"] in BUSY or kind(j) == "chat" and j["status"] != "completed" else ""].append(j)
         self.list = []
         for name, jobs in groups.items():
-            state = self.state if name == "Inbox" else lambda j: ""
-            jobs.sort(key=lambda j: (INBOX.index(state(j)) if state(j) in INBOX else 9, -self.time(j), -int(j["id"])))
-            if jobs:
-                self.list += [name, *jobs]
+            if jobs and self.archive == (not name):
+                jobs.sort(key=lambda j: (INBOX.index(self.state(j)) if name == "Needs you" else 0, -self.time(j), -int(j["id"])))
+                self.list += [name]*bool(name) + jobs
         self.order = [self.row(j) for j in self.list if isinstance(j, dict)]
         if not self.touched and self.order:
             self.sel = self.order[0]  # projects answer one by one, so stay on top until a key is pressed
@@ -466,25 +464,24 @@ class App:
             self.leave()
         self.place = self.order.index(self.sel) if self.sel else 0
 
-    # A piece of work is one line of the list: the job you started, and all that continue it, such as your replies.
+    # A thread is one line of the list: a chat, or a job and all that continue it, such as your replies.
     # The line has the number and the title of the first, and the state of the one that counts now.
 
     def link(self):
-        self.work, self.talks, self.chains = [], [], {}
+        self.threads, self.chains = [], {}
         for project, jobs in self.jobs.items():
             first = {}
             for j in sorted(jobs, key=lambda j: int(j["id"])):
                 j["project"], j["root"] = project, j["id"]
-                if j.get("policy") == "chat":
+                if kind(j) == "chat":
                     j["name"] = self.known.get(f"{project}/{j['id']}", {}).get("name")
                 else:
-                    earlier = re.search(CONTINUES.format(r"(\d+)"), j.get("prompt") or "")
-                    j["root"] = first[j["id"]] = first.get(earlier[1] if earlier else None, j["id"])
+                    j["root"] = first[j["id"]] = first.get(j.get("parent"), j["id"])
                 self.chains.setdefault(self.row(j), []).append(j)
         for chain in self.chains.values():
             # One that failed counts only until the next, and one that is over leaves what was there before
-            now = next((j for j in reversed(chain) if j["status"] in BUSY or j["status"] in ("blocked", "review") or j is chain[-1] and j["status"] in NEEDS), chain[-1])
-            (self.talks if now.get("policy") == "chat" else self.work).append(now)
+            self.threads.append(next((j for j in reversed(chain) if j["status"] in BUSY or j["status"] in ("blocked", "review")
+                                      or j is chain[-1] and j["status"] in NEEDS), chain[-1]))
 
     @staticmethod
     def key(job):
@@ -519,16 +516,13 @@ class App:
         return (last["status"] == last.get("run_status") == "completed" and int(last.get("created") or 0) > self.since
                 and self.seen.get("/".join(self.key(last))) != f"{last.get('run')}:over")
 
-    def asks(self, job):
-        return self.told(job) and bool(re.search(r"\?[\"'`*_)\]]*(\s|$)", self.chain(job)[-1].get("memo") or ""))
-
     def needs(self, job):
         """It waits for you. An answer does until you reply or put it away."""
-        return job["status"] in NEEDS or job["status"] not in BUSY and self.told(job)
+        return kind(job) == "job" and (job["status"] in NEEDS or job["status"] not in BUSY and self.told(job))
 
     def unread(self, job):
         last = self.chain(job)[-1]
-        return job.get("policy") != "chat" and self.needs(job) and last["status"] != "stopped" and self.is_new(last)
+        return self.needs(job) and last["status"] != "stopped" and self.is_new(last)
 
     def saw(self, job, over=False):
         """You read it, or with OVER you finished it and need not be told."""
@@ -547,8 +541,8 @@ class App:
             self.place, self.sel = place, self.order[place]
 
     def read(self):
-        """The keys go to the report."""
-        self.reading = True
+        """The keys go to the thread."""
+        self.reading, self.follow = True, bool(self.view)
         self.saw(self.job())
         self.look_up(self.job())
 
@@ -564,32 +558,33 @@ class App:
                 continue
             self.details[key] = {}
             at = (job["id"], "--project", job["project"])
-            got = lambda result, error, key=key: self.details.get(key, {}).update(result or {})
+            def got(result, error, key=key):
+                self.details.get(key, {}).update(result or {})
+                self.paper = None
             self.background(lambda repo=repo, at=at: rows(repo, "show", *at)[0], got)
             if job.get("branch") and job["status"] not in BUSY:
-                def stat(repo=repo, at=at, whole=self.whole(job)):
-                    text = orc(repo, "diff", *at, "--stat")  # which also gets the branch, if it is on the server
-                    return {"stat": (git(repo, "diff", "--stat", *whole).stdout if whole else text).strip().split("\n")[-1].strip()}
-                self.background(stat, got)
+                def diff(repo=repo, at=at, whole=self.whole(job)):
+                    text = orc(repo, "diff", *at)  # which also gets the branch, if it is on the server
+                    return {"changes": changes(git(repo, "diff", *whole).stdout if whole else text)}
+                self.background(diff, got)
+            if job["status"] in ("failed", "lost"):
+                self.background(lambda repo=repo, at=at: {"output": [plain(line) for line in orc(repo, "watch", *at, "--tail", "6000").split("\n")[-40:]]}, got)
 
     def whole(self, job):
         """What git diff needs to show all that a merge would bring. orc shows only what the last job added."""
         return [f"HEAD...refs/heads/{job['branch']}", "--"] if job["status"] == "review" and job is not self.chain(job)[0] else []
 
     def settle(self):
-        """The cursor rests on a job, so get what is shown beside it."""
+        """Get what the thread on the screen needs: its report, or what it does while it works."""
         job = self.job()
-        if not self.wide or not job or time.time() - self.pressed < .2:
+        if not job or not (self.reading or self.wide and time.time() - self.pressed > .2):
             return
         self.look_up(job)
-        if self.key(job) in self.windows:
-            return
-        if self.view and self.view["auto"] and job["status"] not in BUSY:
-            self.leave()  # it finished, so its report is next
-        elif not self.view and job["status"] == "running" and self.kind(job) == "job" and self.sel != self.quiet:
-            self.watch(job, auto=True)
-
-    quiet = None  # a job of which you want to see the page, not the output
+        works = job["status"] == "running" and not talks(job)
+        if self.view and (self.view["job"] != self.key(job) or not works and job["status"] != "stopping"):
+            self.unwatch()  # it finished, so its report is next
+        elif works and not self.view:
+            self.watch(job)
 
     # Drawing
 
@@ -635,18 +630,14 @@ class App:
             self.put(0, w - width(right) - 2, right, self.dim)
 
     def draw_list(self, room, w):
-        self.bar(w, "", self.project or "")
-        x = 1
-        for name, count in zip(TABS, (self.waiting(), self.turns(), 0)):
-            text = f"{name} {count}" if count else name
-            self.put(0, x, text, curses.A_BOLD if name == self.tab else self.dim)
-            x += len(text) + 3
+        count, x = self.waiting(), 1
+        for name, here in ((f"Mail {count}" if count else "Mail", not self.archive), ("Archive", self.archive)):
+            self.put(0, x, name, curses.A_BOLD if here else self.dim)
+            x += len(name) + 3
         if not self.order:
-            text = ("Checking..." if self.loading else "No chats here. Press c to start one." if self.tab == "Chats" else
-                    "Nothing here yet. Jobs come here when they are over, and chats when you press e." if self.tab == "Archive" else
-                    "Nothing waits for you. Press n to give an agent a job." if self.work else "No jobs yet. Press n to give an agent one.")
-            if not self.projects:
-                text = "No projects yet. Run orc init in one."
+            text = ("No projects yet. Run orc init in one." if not self.projects else "Checking..." if self.loading else
+                    "Nothing here yet. What is over comes here." if self.archive else
+                    "Nothing waits for you. Press n to give an agent a job, or to chat with one.")
             self.put(2, 3, text, self.dim)
             return
         # Headings take a line, and one above them
@@ -661,8 +652,7 @@ class App:
         self.top = max(0, min(self.top, here - 1), here - room + 1)
         if self.place == 0 and here < room:
             self.top = 0
-        many = not self.project and self.tab != "Chats" and len(self.projects) > 1
-        pw = min(14, max(width(p) for p in self.projects)) if many else 0
+        pw = min(14, max(width(p) for p in self.projects)) if len(self.projects) > 1 else 0
         for y, item in enumerate(lines[self.top:self.top + max(room, 0)], 2):
             if isinstance(item, str):
                 self.put(y, 1, item, self.accent)
@@ -686,19 +676,21 @@ class App:
         self.put(y, at + 11, right, self.dim)
 
     def draw_job(self, room, w):
-        """The right side, or all of a small screen: a chat, what a job does, or its report."""
+        """The right side, or all of a small screen: a chat, what a job does, or all about it."""
         j, margin = self.job(), 1 if w < 60 else 3
         if not j:
             return
         self.bar(w, f"{j['project']}  {j['root']}" + f"  {self.title(j)}"*bool(self.view), self.state(j))
         if self.view:
             self.draw_view(room, w)
-        elif self.kind(j) == "chat" and (text := self.known.get("/".join(self.sel), {}).get("text")):
+        elif talks(j) and (text := self.known.get("/".join(self.sel), {}).get("text")):
             text = "\n".join(text).rstrip().split("\n")
             for y, line in enumerate(text[-max(room, 1):], 2):
                 self.put(y, margin, clean(line), 0 if self.sel in self.windows else self.dim)
         else:
-            for y, (text, attr) in self.scrolled(list(self.page(j, min(w - 2*margin, 100))), room):
+            if not self.paper or self.paper[0] != (self.sel, w):
+                self.paper = (self.sel, w), list(self.page(j, min(w - 2*margin, 100)))
+            for y, (text, attr) in self.scrolled(self.paper[1], room):
                 self.put(y, margin, text, attr)
 
     def scrolled(self, lines, room):
@@ -727,8 +719,8 @@ class App:
             self.put(y, 1, text, self.accent if text.startswith("> ") else self.dim if text.startswith("  ") else 0)
 
     def page(self, j, w):
-        """All that was said about it, the newest first."""
-        chain, chat = self.chain(j), j.get("policy") == "chat"
+        """All about a thread: what the agent said last, what it changed, and what was before, the newest first."""
+        chain, chat = self.chain(j), kind(j) == "chat"
         last = chain[-1]
         more = self.details.get(self.key(last), {})
         for text, _ in wrap(self.title(j), w):
@@ -741,55 +733,71 @@ class App:
             took += f", finished {ago(run['finished'])}"
         took += " ago" if took and not took.endswith("now") else ""
         who = last.get("agent", "") + (f" on {last['worker']}" if last.get("worker") else "")
-        yield fit("  ".join(clean(x) for x in (who, took, self.details.get(self.key(j), {}).get("stat") or "") if x), w), self.dim
-        def section(name, text):
+        summary, diff = self.details.get(self.key(j), {}).get("changes") or ("", [])
+        yield fit("  ".join(clean(x) for x in (who, took, summary) if x), w), self.dim
+        def heading(name):
             yield "", 0
             yield name, self.accent
+        def section(name, text):
+            yield from heading(name)
             for line, head in wrap(text, w):
                 yield line, curses.A_BOLD if head else 0
         if chat:
             yield "", 0
             yield ("It waits for a free machine." if j["status"] == "queued" else "Enter goes on with the conversation."), self.dim
+        before = []
         for job in reversed(chain):
-            more = self.details.get(self.key(job), {})
-            said = [(m.get("sender", "").startswith("human"), clean(m.get("body", "")).strip()) for m in reversed(more.get("thread") or [])]
+            told = self.details.get(self.key(job), {}).get("thread") or []
+            said = [(m.get("sender", "").startswith("human"), clean(m.get("body", "")).strip()) for m in reversed(told)]
             # The last word can be yours, such as the note of a merge. The report is the agent's.
             memo = next((body for you, body in said if not you), "" if said else report(job))
             if job is last:
-                if not chat and (memo or job["status"] not in BUSY) and (more or job["status"] != "completed"):
-                    yield from section("Question" if job["status"] == "blocked" else "Report",
-                                       memo or "The agent wrote no report. Press d for its changes, w for its output.")
-                if job["status"] in ("failed", "lost", "stopped") and job.get("detail"):
-                    yield from section("What happened", job["detail"])
+                if not chat and (memo or job["status"] not in BUSY and more):
+                    yield from section("Question" if job["status"] == "blocked" else "Report", memo or "The agent wrote no report.")
             elif memo and not said:
                 said = [(False, memo)]
-            for you, body in said:
-                if you or body != memo or job is not last:
-                    yield from section("You" if you else job.get("agent") or "Agent", body)
+            before += [("You" if you else job.get("agent") or "Agent", body) for you, body in said if you or body != memo or job is not last]
             if job is not chain[0]:
-                yield from section("You", task(job))
+                before.append(("You", task(job)))
             elif task(job) != title(job) and task(job):
-                yield from section("Your message" if chat else "Your task", task(job))
+                before.append(("Your message" if chat else "Your task", task(job)))
+        if last["status"] in ("failed", "lost", "stopped") and last.get("detail"):
+            yield from section("What happened", last["detail"])
+        if any(more.get("output") or []):
+            yield from heading("The end of its output")
+            for line in more["output"]:
+                for a, b in places(line, w):
+                    yield line[a:b], self.dim
+        if diff:
+            yield from heading("Changes")
+            for line, color in diff[:MOST]:
+                attr = curses.A_BOLD if color == "bold" else getattr(self, color) if color else 0
+                for a, b in places(line, w):
+                    yield line[a:b], attr
+            if len(diff) > MOST:
+                yield f"{len(diff) - MOST} more lines. All of it: orc diff {j['id']} --project {j['project']}", self.accent
+        for name, text in before:
+            yield from section(name, text)
 
     def hints(self):
         """The keys that matter here. ? lists them all."""
-        job = self.job()
-        if self.box:
-            if self.box.field != "text":
-                return ["↑ ↓ change" + ", or type a name"*(self.box.field == "model"), "tab next", "enter " + self.box.verb, "esc later"]
-            return ["enter " + self.box.verb] + ["tab agent, model"]*bool(self.box.project) + ["^j new line", "^g editor", "esc later"]
-        if self.view and self.reading:
-            return ["j k scroll", "G live", "w report", "q back"]
-        go = ["n job", "c chat", "tab " + self.beside().lower(), "? keys", "q quit"]
-        chat = job and self.kind(job) == "chat"
-        if not job or not (self.wide or self.reading or chat):
-            return ["enter read"]*bool(job) + go
-        status = job["status"]
-        if chat:
-            return ["enter open", "d diff", "t try", "m merge"] + ["s stop"]*(status in BUSY) + ["e archive"]*(self.tab == "Chats") + go
-        can = ([f"w {'task' if self.view else 'watch'}", "a take over", "s stop"] if status in BUSY else ["r answer", "w watch", "s stop"] if status == "blocked" else
-               ["r answer" if self.asks(job) else "r reply", "d diff"] + ["t try"]*(status == "review") + ["w output"] + ["m merge"]*(status == "review") + ["e close" if status in NEEDS else "e archive"]*self.needs(job))
-        return can + ["? keys", "q back"] if self.reading else ["space scroll"] + can + go
+        job, box = self.job(), self.box
+        if box and box.field != "text":
+            return ["↑ ↓ change" + ", or type a name"*(box.field == "model"), "tab next", "enter " + box.verb, "esc later"]
+        if box:
+            return ["enter " + box.verb] + ["tab job or chat, agent, model"]*bool(box.project) + ["^j new line", "^g editor", "esc later"]
+        go = ["n new", "tab mail" if self.archive else "tab archive", "? keys", "q quit"]
+        if not job:
+            return go
+        status, chat = job["status"], kind(job) == "chat"
+        if chat or talks(job):
+            can = ["enter open"] + ["m merge"]*chat + ["e archive" if chat else "e stop"]*(status != "completed")
+        elif not self.wide and not self.reading:
+            can = ["enter read"]
+        else:
+            can = (["G live"]*bool(self.view and not self.follow) + ["enter talk to it"] if self.reading else ["enter read", "space scroll"]) + ["r " + ("answer" if status == "blocked" else "note" if status in BUSY else "reply")]
+            can += ["m merge"]*(status == "review") + ["e stop"]*(status in BUSY) + ["e close" if status in NEEDS else "e archive"]*self.needs(job)
+        return can + ["? keys", "q back"] if self.reading else can + go
 
     def foot(self, h, w):
         """The last lines: what you write, what happened, and the keys."""
@@ -857,115 +865,46 @@ class App:
             yield "", self.box.about, 0
         if self.box.project:
             agent, machine, online = self.chosen() or ("usual agent", "the server", True)
+            yield "kind", self.box.kind, self.accent | curses.A_BOLD
             yield "who", f"{agent} on {machine}" + ", offline"*(not online), 0 if online else self.red
             yield "model", self.box.pick[2] or "usual model", 0 if self.box.pick[2] else self.dim
             yield "project", self.box.project, 0
 
-    # Other programs, each in a window in front of the list
-
-    def window(self, job, name, hint, *command, folder=None):
-        run = shlex.join(command) + " || { printf '\\nPress Enter to go back '; read -r _; }"
-        p = tmux("new-window", "-P", "-F", "#{window_id}", "-c", folder or self.projects[job["project"]], run,
-                 ";", "set", "-w", "@title", name.replace("#", "##") + " ",  # a ; at the end would be another command
-                 ";", "set", "-w", "@hint", hint, ";", "set", "-w", "pane-border-status", "top",
-                 ";", "set", "-w", "pane-border-format", " #[nodim,bold]#{@title}#[nobold,dim]#[align=right] #[nodim,fg=yellow]#{@mail}#[default,dim]#{@hint} ")
-        if p.returncode:
-            self.message = clean(p.stderr).strip()
-        return p.stdout.strip()
-
-    def diff(self, job):
-        command = [ORC, "diff", job["id"], "--project", job["project"]]
-        if whole := self.whole(job):  # orc still gets the branch, if it is on the server
-            command = ["sh", "-c", shlex.join([*command, "--stat"]) + " >/dev/null && " + shlex.join(["git", "diff", *whole])]
-        # Stay open for a short diff too. git and delta would leave at once.
-        self.window(job, f"{job['project']}  changes of {job['root']}  {self.title(job)}", "q back", "env", "LESS=-R", "DELTA_PAGER=less -R", *command)
-
-    # Before you merge, you can try the result. It is in a git worktree of our own, which stays until you merge or close.
-
-    def copy(self, job):
-        return MAIL/"try"/job["project"]/job["root"]
-
-    def trial(self, job):
-        """A terminal in a copy of your project that has this merged in."""
-        repo, folder, what = self.projects[job["project"]], self.copy(job), self.name(job)
-        if job["status"] in BUSY:
-            self.message = ("Stop the chat first, which saves its work. The conversation stays." if self.kind(job) == "chat" else
-                            f"The agent is still working on {what}.")
-            return
-        def work():
-            branch = f"refs/heads/{job.get('branch')}"
-            orc(repo, "diff", job["id"], "--project", job["project"], "--stat")  # which also gets the branch
-            if not git(repo, "merge-base", "--is-ancestor", branch, "HEAD").returncode:
-                raise Failed("There is nothing to try. All of it is already in your project.")
-            merged = git(repo, "merge-tree", "--write-tree", "HEAD", branch)
-            tree = git(repo, "rev-parse", branch + "^{tree}").stdout.strip() if merged.returncode else merged.stdout.strip()
-            says = (f"This is {what} without the last changes of your project, because the two have conflicts." if merged.returncode else
-                    f"This is a copy of your project with {what} merged in.")
-            if git(folder, "rev-parse", "HEAD^{tree}").stdout.strip() == tree:
-                return says, False
-            MAIL.mkdir(parents=True, exist_ok=True, mode=0o700)
-            commit = git(repo, "commit-tree", tree, "-p", branch, "-m", TRY).stdout.strip()
-            made = (git(folder, "checkout", "-q", "--detach", commit) if folder.exists() else
-                    git(repo, "worktree", "add", "-q", "--detach", str(folder), commit))
-            if made.returncode:
-                raise Failed(clean(made.stderr).strip())
-            return says, True
-        def ready(result, error):
-            self.busy, self.message = "", error or ""
-            if error:
-                return
-            (says, new), opened = result, self.tries.get(self.row(job))
-            if opened and new:
-                tmux("kill-window", "-t", opened)  # it runs what was there before
-            elif opened and not tmux("select-window", "-t", opened).returncode:
-                return
-            says += "\nRun it here. Then ctrl-q, and m to merge or r to say what is wrong. This folder goes when you merge or close it.\n"
-            opened = self.window(job, f"{job['project']}  try {job['root']}  {self.title(job)}", "ctrl-q back",
-                                 "sh", "-c", 'printf "%s\\n" "$1"; "$2"; true', "sh", says, pwd.getpwuid(os.getuid()).pw_shell or "sh", folder=str(folder))
-            if opened:
-                tmux("set", "-w", "-t", opened, "@chat", "1")  # it stays open too
-                self.tries[self.row(job)] = opened
-        self.busy = OPENING
-        self.background(work, ready)
-
-    def drop(self, job):
-        """The copy goes, unless you changed files there."""
-        repo, folder = self.projects[job["project"]], self.copy(job)
-        if opened := self.tries.pop(self.row(job), None):
-            tmux("kill-window", "-t", opened)
-        def work():
-            if git(folder, "status", "--porcelain", "--untracked-files=no").stdout or git(folder, "log", "-1", "--format=%s").stdout.strip() != TRY:
-                return f"\nYour own changes are still in {folder}"
-            git(repo, "worktree", "remove", "--force", str(folder))
-        def done(kept, error):
-            self.message += kept or ""
-        if folder.exists():
-            self.background(work, done)
+    # The conversation with an agent, in a window that stays open when you come back
 
     def attach(self, job, *flags):
-        """Talk to its agent, in a window that stays open when you come back."""
-        key, now = self.key(job), time.time()
+        key, project, command = self.key(job), job["project"], [ORC, "attach", job["id"], "--project", job["project"], *flags]
         if key in self.windows and not tmux("select-window", "-t", self.windows[key]["id"]).returncode:
             return
-        opened = self.window(job, f"{job['project']}  {job['root']}  {self.title(job)}", "ctrl-q back",
-                             ORC, "attach", job["id"], "--project", job["project"], *flags)
-        if opened:
-            tmux("set", "-w", "-t", opened, "@chat", "1")
-            self.windows[key] = dict(id=opened, size="", text=[], seen=[], inside="1", moved=0, here=now)
-            if self.tab == "Archive" and self.kind(job) == "chat":  # it is no longer here
-                self.show("Chats", self.row(job))
-            self.look()
+        run = shlex.join(command) + " || { printf '\\nPress Enter to go back '; read -r _; }"
+        name = f"{project}  {job['root']}  {self.title(job)}".replace("#", "##") + " "  # a ; at the end would be another command
+        p = tmux("new-window", "-P", "-F", "#{window_id}", "-c", self.projects[project], run,
+                 ";", "set", "-w", "@title", name, ";", "set", "-w", "pane-border-status", "top")
+        if p.returncode:
+            self.message = clean(p.stderr).strip()
+            return
+        self.windows[key] = dict(id=p.stdout.strip(), size="", text=[], inside="1", here=time.time())
+        if self.archive:
+            job["status"] = "queued"
+            self.did()
+            self.show(self.row(job))
+        self.look()
 
-    def take(self, job):
-        if job.get("run_status") == "running" and job.get("interactive") != "1":
-            self.confirm(f"Stop {self.name(job)} and talk to its agent?", lambda: self.attach(job, "--yes"))
-        elif job.get("run"):
+    def enter(self, job):
+        """One step further in: from the list to the thread, and from there to its agent."""
+        if talks(job):
             self.attach(job)
-        else:
+        elif not self.reading:
+            self.read()
+        elif not job.get("run"):
             self.message = "It has not started yet."
+        elif job.get("run_status") == "running":
+            self.confirm(f"Stop {self.name(job)} and talk to its agent?", lambda: self.attach(job, "--yes"))
+        else:
+            self.confirm(f"Talk to the agent of {self.name(job)}?", lambda: self.attach(job))
 
     def look(self):
-        """What the open chats show. A screen that moves by itself is an agent that works."""
+        """Keep the open chats at the size of the screen, and remember what they show."""
         self.looked = now = time.time()
         for key, chat in list(self.windows.items()):
             p = tmux("display", "-p", "-t", chat["id"], "#{window_active} #{client_width} #{client_height}",
@@ -976,24 +915,22 @@ class App:
                 continue
             state, *text = p.stdout.split("\n")
             here, *size = state.split(" ")
-            text = text[:-2]  # the last line is the bar of the session's own tmux
+            text = [line.rstrip() for line in text[:-2]]  # the last line is the bar of the session's own tmux
             if size != chat["size"] and all(size):
                 chat["size"] = size  # one line more than the screen has, which hides that bar
                 tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
             if any(text):
                 known = self.known.setdefault("/".join(key), {"name": ""})
-                known.update(text=[line.rstrip() for line in text], name=known["name"] or said_first(text))
+                known.update(text=text, name=known["name"] or said_first(text))
             if here != chat["inside"]:
                 chat["inside"], self.last = here, 0  # you came or went, so bring the list up to date
-            if here == "1":
-                chat.update(text=text, seen=text, here=now)
-            elif text != chat["text"]:
-                chat.update(text=text, moved=now)
-            elif now - max(chat["moved"], chat["here"]) > AWAY:
+            if here == "1" or text != chat["text"]:
+                chat.update(text=text, here=now)
+            elif now - chat["here"] > AWAY:
                 tmux("kill-window", "-t", chat["id"])
-        count = self.waiting() + self.turns()
+        count = self.waiting()
         mail = f"{count} need{'s'*(count == 1)} you   "*bool(count)
-        if (self.windows or self.tries) and mail != self.mail:
+        if self.windows and mail != self.mail:
             self.mail = mail
             tmux("set", "-g", "@mail", mail)
 
@@ -1001,33 +938,24 @@ class App:
 
     def state(self, job):
         """One word for the list."""
-        status, chat = job["status"], self.windows.get(self.key(job))
-        if chat:
-            waits = chat["text"] != chat["seen"] or chat.get("inside") != "1" and choosing(chat["text"])
-            return "working" if time.time() - chat["moved"] < 2 else "your turn" if waits else "open"
-        if job.get("policy") == "chat":
-            return "archived" if status == "completed" else CHAT.get(status, "idle")
-        return ("asks you" if status not in BUSY and self.asks(job) else "answered" if status == "completed" and self.needs(job)
-                else WORDS.get(status, status))
+        if talks(job):
+            return CHAT.get(job["status"], "idle")
+        return "answered" if job["status"] == "completed" and self.needs(job) else WORDS.get(job["status"], job["status"])
 
     def waiting(self):
-        return sum(self.needs(j) for j in self.work)
+        return sum(self.needs(j) for j in self.threads)
 
-    def turns(self):
-        return sum(self.state(j) == "your turn" for jobs in self.jobs.values() for j in jobs if self.key(j) in self.windows)
-
-    def watch(self, job, auto=False):
+    def watch(self, job):
         """Everything a job printed, and then what it goes on to print."""
-        back, said = self.reading, []
-        self.unwatch()
+        said = []
         try:
             p = subprocess.Popen([ORC, "watch", job["id"], "--project", job["project"]], cwd=self.projects[job["project"]],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as e:
             self.message = f"cannot start it: {e}"
             return
-        self.view = dict(process=p, said=said, width=0, auto=auto, back=back)
-        self.scroll, self.follow, self.reading = 0, True, back or not auto
+        self.view = dict(job=self.key(job), process=p, said=said, width=0)
+        self.scroll, self.follow = 0, True
         def read():
             for line in io.TextIOWrapper(p.stdout, "utf-8", "replace", "\n"):
                 said.append(plain(line))
@@ -1044,14 +972,6 @@ class App:
         if self.view:
             self.view["process"].terminate()
             self.view, self.scroll = None, 0
-
-    def output(self, job):
-        """What it prints, or its report again."""
-        self.quiet = self.sel if self.view else None
-        if self.view:
-            self.unwatch()
-        else:
-            self.watch(job)
 
     # Finishing with a job
 
@@ -1077,32 +997,35 @@ class App:
             self.ask = question, yes
 
     def merge(self, job):
-        repo, chain = self.projects[job["project"]], self.chain(job)
+        repo, chain, what, chat = self.projects[job["project"]], self.chain(job), self.name(job), kind(job) == "chat"
+        if not chat and job["status"] != "review":
+            self.message = f"There is nothing to merge in {what}."
+            return
         into = clean(git(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "a detached HEAD")
-        what = self.name(job)
         def work():
-            said, more = self.tell(job, "merge"), []
-            for j in self.jobs.get(job["project"], []):  # what this one continued came with it
-                if j["id"] != job["id"] and j["status"] == "review" and not git(
-                        repo, "merge-base", "--is-ancestor", "refs/heads/" + j["branch"], "HEAD").returncode:
-                    self.tell(j, "merge")
-                    if j not in chain:
-                        self.saw(j, over=True)
-                        more.append(j["root"])
-                elif j in chain and j["status"] in ("failed", "lost"):
+            if job["status"] in BUSY:  # the changes are saved when its agent stops
+                self.tell(job, "stop")
+                for _ in range(120):
+                    if rows(repo, "show", job["id"], "--project", job["project"])[0]["run_status"] != "running":
+                        break
+                    time.sleep(.5)
+            said = self.tell(job, "merge")
+            for j in chain:  # what this one continued came with it
+                if j is not job and j["status"] in NEEDS:
                     self.tell(j, "close")
-            return said + f" It took {' and '.join(more)} with it."*bool(more)
+            return said
         def failed(error):
             if files := re.search(r"conflicts in (.+?)[ .]*$", error, re.M):
                 self.confirm(f"{what.capitalize()} conflicts with {into} in {files[1]}. Let an agent sort it out?", lambda: self.untangle(job, into, files[1]))
             return bool(files)
-        self.confirm(f"Merge {what} into {into}?", lambda: self.act("Merging...", job, work, self.drop if self.kind(job) == "chat" else self.finished, failed))
+        self.confirm(f"Merge {what} into {into}?" + " Its agent stops first."*(job["status"] in BUSY),
+                     lambda: self.act("Merging...", job, work, None if chat else self.finished, failed))
 
     def untangle(self, job, into, files):
         """Start a job from a commit that has both sides, with the conflicts marked in the files. Merging it takes both."""
         repo, project, what = self.projects[job["project"]], job["project"], self.name(job)
-        text = (f"Sort out the conflicts between {what} and {into}, in {files}." + CONTINUES.format(job["id"])
-                + " The commit you start from has both versions of these files, between <<<<<<< and >>>>>>> marks. "
+        text = (f"Sort out the conflicts between {what} and {into}, in {files}." + EARLIER + job["id"]
+                + ". The commit you start from has both versions of these files, between <<<<<<< and >>>>>>> marks. "
                 f"Keep what both sides wanted, leave no marks, and check that it works.\n\n"
                 f"The earlier task:\n{clean(job.get('prompt', ''))[:8000]}\n\nThe earlier report:\n{report(job)[:8000]}")
         def work():
@@ -1112,31 +1035,32 @@ class App:
             if made.returncode:
                 raise Failed(clean(made.stderr).strip())
             where = [x for flag, value in (("--agent", job.get("agent")), ("--model", job.get("model")), ("--machine", job.get("worker"))) if value for x in (flag, value)]
-            return rows(repo, "run", "--project", project, "--base", made.stdout.strip(), *where, "--", text)[0]["id"]
+            return rows(repo, "run", "--project", project, "--parent", job["id"], "--base", made.stdout.strip(), *where, "--", text)[0]["id"]
         def started(number, error):
-            self.busy, self.message = "", error or (f"Job {number} sorts it out. Merging it takes {what} too." if self.kind(job) == "chat" else
+            self.busy, self.message = "", error or (f"Job {number} sorts it out. Merging it takes {what} too." if kind(job) == "chat" else
                                                     f"An agent sorts it out. Then you can merge {what}.")
             if not error:
-                self.add(project, number, prompt=text, agent=job.get("agent", ""), policy="submitted")
+                self.add(project, number, parent=job["id"], prompt=text, agent=job.get("agent", ""), policy="submitted")
         self.busy = "Starting..."
         self.background(work, started)
 
     def close(self, job):
-        chain = self.chain(job)
-        if self.kind(job) == "chat":
-            def archive():
-                self.act("Archiving...", job, lambda: self.tell(job, "close").replace("Closed", "Archived"), self.finished)
-            if self.state(job) in ("active", "waiting", "working"):
-                self.confirm(f"Archive {self.name(job)}? Its agent stops. The conversation stays.", archive)
-            elif job["status"] != "completed":
+        chain, what, status = self.chain(job), self.name(job), job["status"]
+        if kind(job) == "chat":
+            archive = lambda: self.act("Archiving...", job, lambda: self.tell(job, "close").replace("Closed", "Archived"), self.finished)
+            if status in BUSY:
+                self.confirm(f"Archive {what}? Its agent stops. The conversation stays.", archive)
+            elif status != "completed":
                 archive()
-        elif job["status"] not in NEEDS:
+        elif status in BUSY:
+            self.confirm(f"Stop {what}?", lambda: self.act("Stopping...", job, lambda: self.tell(job, "stop")))
+        elif status not in NEEDS:
             if self.needs(job):  # an answer, and orc has no more to do with it
                 self.saw(job, over=True)
                 self.leave()
                 self.arrange()
-        elif job["status"] in ("failed", "lost") and any(j["status"] == "review" for j in chain):
-            self.confirm(f"Drop the last reply to {self.name(job)}? What was there before stays.",
+        elif status in ("failed", "lost") and any(j["status"] == "review" for j in chain):
+            self.confirm(f"Drop the last reply to {what}? What was there before stays.",
                          lambda: self.act("Closing...", job, lambda: self.tell(job, "close") and ""))
         else:
             def work():
@@ -1144,26 +1068,18 @@ class App:
                     if j["status"] in NEEDS:
                         said = self.tell(j, "close")
                 return said
-            self.confirm(f"Close {self.name(job)} without merging? Its branch stays.", lambda: self.act("Closing...", job, work, self.finished))
-
-    def stop(self, job):
-        self.confirm(f"Stop {self.name(job)}?", lambda: self.act("Stopping...", job, lambda: self.tell(job, "stop")))
-
-    @staticmethod
-    def kind(job):
-        return "chat" if job.get("policy") == "chat" else "job"
+            self.confirm(f"Close {what} without merging? Its branch stays.", lambda: self.act("Closing...", job, work, self.finished))
 
     def name(self, job):
-        return f"{self.kind(job)} {job['root']}"
+        return f"{kind(job)} {job['root']}"
 
     def finished(self, job):
         """Merged or closed, so the cursor goes to the one that takes its place."""
         self.saw(job, over=True)
-        self.drop(job)
         for j in self.chain(job):
             if key := self.windows.pop(self.key(j), None):
                 tmux("kill-window", "-t", key["id"])
-            if j["status"] in NEEDS or self.kind(j) == "chat":
+            if j["status"] in NEEDS or kind(j) == "chat":
                 j["status"] = "completed"
         if self.sel == self.row(job):
             self.leave()
@@ -1174,7 +1090,7 @@ class App:
     def here(self):
         """The project for something new."""
         job = self.job()
-        return self.project or (job["project"] if job else next(iter(self.projects)))
+        return job["project"] if job else next(iter(self.projects))
 
     def where(self, project):
         """Where something new can go, as (agent, machine, online): the server first, and what is off last."""
@@ -1194,6 +1110,8 @@ class App:
     def choices(self):
         """What the field you are in can be, and which of them it is."""
         box = self.box
+        if box.field == "kind":
+            return list(KINDS), list(KINDS).index(box.kind)
         if box.field == "project":
             names = sorted(self.projects)
             return names, names.index(box.project)
@@ -1206,7 +1124,10 @@ class App:
     def change(self, step):
         box, (names, now) = self.box, self.choices()
         to = (now + step) % max(1, len(names))
-        if box.field == "project":
+        if box.field == "kind":
+            box.kind = self.picks["kind"] = names[to]
+            box.verb, box.hint = KINDS[box.kind]
+        elif box.field == "project":
             box.project = names[to]
         elif box.field == "model":
             box.pick[2] = names[to] if to else ""
@@ -1235,14 +1156,14 @@ class App:
     def write(self, c):
         """A key for the box."""
         box = self.box
-        fields = ["text"] + ["who", "model"]*bool(box.project) + ["project"]*(bool(box.project) and len(self.projects) > 1)
+        fields = ["text"] + ["kind", "who", "model"]*bool(box.project) + ["project"]*(bool(box.project) and len(self.projects) > 1)
         step = {curses.KEY_UP: -1, curses.KEY_LEFT: -1, curses.KEY_DOWN: 1, curses.KEY_RIGHT: 1}.get(c)
         if c in ("\x1b", "\x03"):
             self.keep()
             self.box = None
             box.done()
         elif c in ENTER:
-            if box.text.strip() or box.key.startswith("chat"):
+            if box.text.strip() or box.kind == "chat":
                 box.send(box.text.strip())
         elif c in ("\t", curses.KEY_BTAB):
             box.field = fields[(fields.index(box.field) + (1 if c == "\t" else -1)) % len(fields)]
@@ -1303,15 +1224,15 @@ class App:
         box.done()
         self.background(lambda: work(request), done)
 
-    def new(self, kind):
+    def new(self):
         project = self.here()
         self.load_workers(project)  # what is shown is brought up to date
-        verb, hint = {"job": ("start", "What should the agent do? It starts from your last commit."),
-                      "chat": ("open", "Your first message, or only enter.")}[kind]
-        self.compose(Box(kind, f"New {kind}", verb, hint, lambda text: self.begin(text, kind == "chat"), project, self.picks[kind]))
+        box = Box("new", "New", *KINDS[self.picks["kind"]], self.begin, project, self.picks["new"])
+        box.kind = self.picks["kind"]
+        self.compose(box)
 
-    def begin(self, text, chat):
-        project = self.box.project
+    def begin(self, text):
+        project, chat = self.box.project, self.box.kind == "chat"
         repo, place = self.projects[project], self.chosen()
         if chat and project in self.workers and not (place and place[2]):
             self.message = f"{place[1]} is offline." if place else "No machine is connected. Run orc init in this project."
@@ -1324,19 +1245,15 @@ class App:
                 args += [flag, value] if value else []
             return rows(repo, *args, *(["--", text] if text else []))[0]["id"]
         def started(number):
-            if chat and self.tab != "Chats":
-                self.turn("Chats")
             self.add(project, number, prompt=text, agent=agent, model=model, policy="chat" if chat else "submitted")
             self.picks["models"][agent] = model
             self.remember()
             if chat:
-                self.project = self.project and project
-                self.sel, self.touched = (project, number), True
-                self.arrange()
+                self.show((project, number))
                 self.attach(self.job())
             else:
                 self.message = f"Started job {number}."
-        self.send(OPENING if chat else "Starting...", [project, agent, machine, model, commit], work, started)
+        self.send(OPENING if chat else "Starting...", [chat, project, agent, machine, model, commit], work, started)
 
     def reply(self, job):
         project, to, asked = job["project"], self.latest(job), job["status"] == "blocked"
@@ -1346,14 +1263,13 @@ class App:
         def said(made):
             if made["reply"] == "started":
                 self.message = f"Sent. An agent goes on with {self.name(job)}."
-                self.add(project, made["id"], prompt=box.text.strip() + CONTINUES.format(to["id"]), agent=to.get("agent", ""), policy="submitted")
-                if self.tab == "Archive":  # it is no longer here
-                    self.show("Mail", self.row(job))
+                self.add(project, made["id"], parent=to["id"], prompt=box.text.strip(), agent=to.get("agent", ""), policy="submitted")
+                self.show(self.row(job))
             else:
                 self.message = (f"Sent. {self.name(job).capitalize()} continues with your answer." if made["reply"] == "answered" else
-                                "Saved as a note. The agent is not told while it works. Press a to talk to it.")
+                                "Saved as a note. The agent is not told while it works. To talk to it, open it and press enter.")
                 self.did()
-        box = Box(f"{project}/{to['id']}", f"{'Answer to' if asked or self.asks(job) else 'Reply to'} {job['root']}", "send",
+        box = Box(f"{project}/{to['id']}", f"{'Answer to' if asked else 'Reply to'} {job['root']}", "send",
                   "Your answer. The agent waits for it." if asked else "What should happen next? An agent goes on with it.",
                   lambda text: self.send("Sending...", [], work, said))
         box.about = self.title(job)
@@ -1395,31 +1311,22 @@ class App:
         elif c == "?":
             self.help = True
         elif c in BACK:
-            if self.view and not self.view["auto"]:
-                self.reading = self.view["back"]
-                self.unwatch()
-            elif self.reading:
+            if self.reading and self.wide:  # it stays beside the list
                 self.reading, self.scroll, self.follow = False, 0, True
+            elif self.reading:
+                self.leave()
             else:
                 return c not in ("q", "\x03")
-        elif c == "u":
-            self.last = 0
         elif c in ("\t", curses.KEY_BTAB):
-            self.turn(self.beside(1 if c == "\t" else -1))
-        elif c == "p":
-            self.leave()
-            self.filter_project()
-        elif c in ("n", "c"):
+            self.turn(not self.archive)
+        elif c == "n":
             if self.projects:
-                self.new("chat" if c == "c" else "job")
+                self.new()
             else:
                 self.message = "Run orc init in a project first."
-        elif job and self.kind(job) == "chat" and (c in OPEN or c in ("a", "r", "w")):
-            self.attach(job)
-        elif job and c in OPEN:
-            self.read()
-        elif job and (action := {"d": self.diff, "t": self.trial, "r": self.reply, "m": self.merge, "e": self.close, "a": self.take,
-                                 "w": self.output, "s": self.stop}.get(c)):
+        elif job and (c in ENTER or c in OPEN and not self.reading or c == "r" and talks(job)):
+            self.enter(job)
+        elif job and (action := {"r": self.reply, "m": self.merge, "e": self.close}.get(c)):
             action(job)
         return True
 
@@ -1483,9 +1390,9 @@ class App:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["--inside", "orcmail"], ["--inside", "orcchat"]):
+    if sys.argv[1:] == ["--inside"]:
         os.environ.setdefault("ESCDELAY", "25")
-        curses.wrapper(App(sys.argv[2] == "orcchat").main)
+        curses.wrapper(App().main)
         sys.exit()
     if len(sys.argv) > 1:
         print("orcmail: read and answer your agents like mail. Run it without arguments.\n\n"
@@ -1496,4 +1403,4 @@ if __name__ == "__main__":
     for program in (ORC, "tmux"):
         if not shutil.which(program):
             sys.exit(f"orcmail needs {os.path.basename(program)}. Install it first.")
-    sys.exit(start(Path(sys.argv[0]).name))
+    sys.exit(start())

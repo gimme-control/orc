@@ -571,6 +571,8 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
   else if (status == "idle")
     state += ", a chat you can open again";
   field("Status", state, status_sgr(status));
+  if (!get(t, "parent").empty())
+    field("Follows", "job " + clean(get(t, "parent"), false), "");
   field("Agent", clean(get(t, "agent"), false), "");
   field("Model", clean(get(t, "model"), false), "");
   string machine = clean(machine_of(t), false);
@@ -1360,7 +1362,7 @@ const std::vector<Command> &commands() {
        "orc chat \"How does the parser work?\""},
       {"run", "Start", "PROMPT", "Give an agent a job, in its own worktree and branch",
        "orc run [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT]\n"
-       "        [--requires TAG,TAG] [--request-id KEY] [--private] PROMPT",
+       "        [--requires TAG,TAG] [--request-id KEY] [--parent ID] [--private] PROMPT",
        "Uncommitted changes are not included. Put a prompt that starts with a dash after --.\n"
        "  --agent NAME       an agent that a worker offers, see orc workers\n"
        "  --model NAME       a model by the agent's own name for it.\n"
@@ -1369,6 +1371,7 @@ const std::vector<Command> &commands() {
        "  --base COMMIT      start from another commit or branch, not your current one\n"
        "  --requires TAGS    every tag must match the worker, for example gpu,cuda\n"
        "  --request-id KEY   repeat a lost submission safely with the same key\n"
+       "  --parent ID        the earlier job that this one continues\n"
        "  --private          hide the job from other jobs' mailboxes",
        "orc run \"Add tests for the parser\""},
       {"stop", "Start", "ID", "Stop a queued or running job", "orc stop ID",

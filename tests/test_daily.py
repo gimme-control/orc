@@ -790,6 +790,7 @@ open('result', 'w').write('work'); log('starts', 0)
         self.orc("run", "old", "--request-id", "same")
         with contextlib.closing(sqlite3.connect(self.home / "orc.sqlite3")) as db:
             db.execute("ALTER TABLE tasks DROP COLUMN model")
+            db.execute("ALTER TABLE tasks DROP COLUMN parent")
             db.commit()
         self.assertEqual(self.show(1)["model"], "")
         self.orc("run", "old", "--request-id", "same")

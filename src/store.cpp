@@ -98,6 +98,7 @@ CREATE INDEX IF NOT EXISTS log_page ON logs(run,id);
 
 )SQL";
 
+const string continues = "char(10)||char(10)||'---'||char(10)||'This continues earlier job '"; // see follow_up()
 // v3 keeps historical hexadecimal log rows intact and stores new output as BLOBs.
 void migrate(DB &db) {
   db.script("BEGIN IMMEDIATE");
@@ -129,6 +130,12 @@ void migrate(DB &db) {
   // Older v3 programs ignore this column, so going back to one stays safe.
   if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='model'").empty())
     db.script("ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''");
+  // The job that this one continues. Before, only the text for the agent said so.
+  if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='parent'").empty())
+    db.script(("ALTER TABLE tasks ADD COLUMN parent INTEGER;"
+               "UPDATE tasks SET parent=(SELECT p.id FROM tasks p WHERE p.project=tasks.project AND p.id<tasks.id AND "
+               "p.id=CAST(substr(tasks.prompt,instr(tasks.prompt," + continues + ")+length(" + continues + ")) AS INTEGER)) "
+               "WHERE instr(prompt," + continues + ")").c_str());
   // Projects that share a database can each have a worker of the same name.
   if (db.query("SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk").empty()) {
     db.script("ALTER TABLE workers RENAME TO old_workers");
@@ -156,7 +163,7 @@ DB &database() {
     if (d->query("SELECT 1 FROM pragma_user_version WHERE user_version=3 AND "
                  "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
                  "('task_history','queued_tasks','inbox_order','recent_failures'))=4 AND "
-                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='model') AND "
+                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='parent') AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk)").empty())
       migrate(*d);
     return d;
@@ -200,7 +207,7 @@ void model(const string &s) {
 }
 const string now = "CAST(strftime('%s','now') AS INTEGER)";
 const string view =
-    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,
+    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,t.parent,
  r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
 const string silent = "No contact with the worker. The job may still be running there and "
@@ -443,6 +450,10 @@ Rows assign(DB &db, Row &p, const string &project) {
     p["tags"] += (p["tags"].empty() ? "@" : ",@") + machine;
   require(is_commit(p.at("base")), "invalid commit");
   require(chat || p.at("prompt").find_first_not_of(" \t\r\n") != string::npos, "empty assignment");
+  if (!p["parent"].empty()) {
+    number(p["parent"]);
+    require(!q("SELECT 1 FROM tasks WHERE project=:project AND id=:parent").empty(), "assignment not found");
+  }
   if (!p["request_id"].empty()) {
     name(p["request_id"]);
     auto old = q(R"SQL(SELECT t.id,t.status,
@@ -457,8 +468,8 @@ Rows assign(DB &db, Row &p, const string &project) {
       return old;
     }
   }
-  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model) "
-           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model) RETURNING id,status");
+  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model,parent) "
+           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model,NULLIF(:parent,'')) RETURNING id,status");
   if (!p["request_id"].empty()) {
     p["id"] = created.front().at("id");
     q("INSERT INTO requests VALUES(:project,:request_id,:id,:base)");

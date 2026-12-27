@@ -297,6 +297,35 @@ class OrcTest(unittest.TestCase):
             self.assertEqual(self.orc("log")[0]["base"], self.git("rev-parse", "HEAD"))
         self.assertEqual(self.show(1)["status"], "review")
 
+    def test_a_job_knows_which_one_it_continues(self):
+        self.orc("run", "The task")
+        self.worker("open('made','w').write('one')")
+        self.orc("reply", 1, "More")
+        self.orc("run", "Sort it out", "--parent", 2)
+        self.assertEqual([j["parent"] for j in self.orc("log")], ["2", "1", ""])
+        self.assertEqual(self.show(2)["parent"], "1")
+        self.assertIn("Follows  job 1", self.run_cmd(Orc, "show", "2"))
+        self.assertNotIn("Follows", self.run_cmd(Orc, "show", "1"))
+        for bad in ("9", "x", "0"):
+            self.orc("run", "no", "--parent", bad, ok=False)
+        self.orc("init", "other", "--local")
+        self.orc("run", "no", "--parent", 1, ok=False)  # of another project
+        self.assertEqual(len(self.orc("log")), 0)
+
+    def test_replies_from_before_get_their_parent(self):
+        import sqlite3
+        self.orc("run", "The task")
+        self.worker("open('made','w').write('one')")
+        self.orc("reply", 1, "More")
+        self.worker("open('more','w').write('two')")
+        self.orc("reply", 2, "Even more")  # its prompt has that of job 2, which has that of job 1
+        self.orc("run", "x\n\n---\nThis continues earlier job 77.")  # only a person who writes the same
+        with sqlite3.connect(self.home/"orc.sqlite3") as db:
+            db.execute("ALTER TABLE tasks DROP COLUMN parent")
+        self.assertEqual([j["parent"] for j in self.orc("log")], ["", "2", "1", ""])
+        self.orc("run", "An older orc says nothing about it")
+        self.assertEqual(self.show(5)["parent"], "")
+
     def test_failed_commit_reports_stderr(self):
         self.git("config", "user.name", "")
         self.orc("run", "bad identity")

@@ -53,7 +53,7 @@ class Text(unittest.TestCase):
                            (["ab", "\n", "cd", up, "X", down, "Y"], "abX\ncdY"), (["ab", "\x01", "X", "\x05", "Y"], "XabY"),
                            (["a", "\n", "bcd", "\x15"], "a\n"), ([back, left, up], ""), (["a\tb\x1b[2J"], "a   b[2J"),
                            (["one two six", up, "!"], "one! two six")):
-            box = orcmail.Box("new", "New job", "start", "", None)
+            box = orcmail.Box("new", "New", "start", "", None)
             box.room = 9
             for c in keys:
                 box.edit(c)
@@ -72,16 +72,14 @@ class Title(unittest.TestCase):
                              (["› hello", "> quoted", "›"], "hello"), ([], ""), (["a -> b", "x > y"], "")):
             self.assertEqual(orcmail.said_first(screen), name, screen)
 
-    def test_an_agent_that_waits_for_a_choice(self):
-        for screen, waits in (
-                ([" Trust this folder?", "", " ❯ No, exit", "   Yes, I trust this folder", "", " enter to confirm · esc to cancel"], True),
-                (["  Trust this folder?", "› 1. Trust and continue", "  2. Back", "", "  enter continue · esc back · ^c quit"], True),
-                (["❯ run it", "Do you want to proceed?", "│ ❯ 1. Yes", "│   2. No", "Esc to cancel"], True),
-                (["Which one?", "  1. Red", "❯ 2. Blue"], True),
-                (["❯ fix it", "Done.", "❯ ", "  ? for shortcuts"], False), (["❯ 1. do this", "Done", "❯ "], False),
-                (["› Ask Codex to do anything", "  low · ← for agents · ? for shortcuts"], False),
-                (["❯ half a thought", "  esc to interrupt"], False), (["1. one", "2. two", "enter and esc"], False), ([], False)):
-            self.assertEqual(orcmail.choosing(screen), waits, screen)
+    def test_a_diff_becomes_lines_with_a_color(self):
+        diff = ("diff --git a/x.py b/x.py\nindex 1..2 100644\n--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@ def f\n same\n--- old\n+new\x1b[2J\n"
+                "diff --git a/logo b/logo\nnew file mode 100644\nBinary files /dev/null and b/logo differ\n")
+        said, lines = orcmail.changes(diff)
+        self.assertEqual(said, "2 files changed, +1 -1")
+        self.assertEqual(lines[:5], [("x.py", "bold"), ("@@ -1,2 +1,2 @@ def f", "dim"), (" same", ""), ("--- old", "red"), ("+new[2J", "green")])
+        self.assertIn(("logo", "bold"), lines)
+        self.assertEqual(orcmail.changes("")[0], "")
 
     def test_title_is_the_first_sentence(self):
         for prompt, title in (("\n Fix it. Then test.\nMore", "Fix it"), ("Use v1.2 here", "Use v1.2 here"),
@@ -104,12 +102,6 @@ class Controls(unittest.TestCase):
         self.app.arrange()
         self.app.scr = Mock()
         self.app.scr.getmaxyx.return_value = (24, 80)
-
-    def test_cycle_filter(self):
-        for expected in [[("a", "1")], [("b", "1")], [("a", "1"), ("b", "1")]]:
-            self.app.filter_project()
-            self.assertEqual(self.app.order, expected)
-            self.assertIn(self.app.sel, expected)
 
     def workers(self):
         self.app.workers = {"a": [
@@ -142,14 +134,11 @@ class Controls(unittest.TestCase):
         down, up = orcmail.curses.KEY_DOWN, orcmail.curses.KEY_UP
         self.assertEqual(self.sent("n", *"do it", "\r"), ["/a", "run", "--project", "a", "--request-id", "--agent", "claude",
                                                           "--machine", "oracle", "--", "do it"])
-        self.assertEqual(self.sent("n", *"more", "\t", down, "\t", *"gptx", "\x7f", "\r"), [
+        self.assertEqual(self.sent("n", *"more", "\t", "\t", down, "\t", *"gptx", "\x7f", "\r"), [
             "/a", "run", "--project", "a", "--request-id", "--agent", "codex", "--machine", "oracle", "--model", "gpt", "--", "more"])
         self.assertEqual(self.sent("n", *"x", "\r")[6:11], ["codex", "--machine", "oracle", "--model", "gpt"])  # the last choice stays
-        self.app.attach = self.mock()
-        self.assertEqual(self.sent("c", "\r")[6:], ["claude", "--machine", "oracle"])  # chats have their own
-        self.type("\t", "\t")
-        self.assertEqual(self.sent("n", *"x", "\t", up, "\r")[-4:], ["--machine", "oracle", "--", "x"])  # another agent has other models
-        self.assertEqual(self.sent("n", *"x", "\t", "\t", "\t", down, "\r")[:4], ["/b", "run", "--project", "b"])
+        self.assertEqual(self.sent("n", *"x", "\t", "\t", up, "\r")[-4:], ["--machine", "oracle", "--", "x"])  # another agent has other models
+        self.assertEqual(self.sent("n", *"x", "\t", "\t", "\t", "\t", down, "\r")[:4], ["/b", "run", "--project", "b"])
         self.assertEqual([j["id"] for j in self.app.jobs["b"]], ["1", "3"])  # it shows at once
         self.assertEqual(self.app.sel, ("a", "1"))  # and the cursor stays where it was
 
@@ -158,7 +147,7 @@ class Controls(unittest.TestCase):
         self.workers()
         app.jobs["b"] = [dict(id=str(n), agent=agent, model=model, created=n, run_status=status, status="completed") for n, (agent, model, status) in enumerate((
             ("claude", "opus", "review"), ("claude", "haiku", "completed"), ("claude", "opus", "review"), ("claude", "hiaku", "failed"), ("codex", "gpt", "review"), ("codex", "", "review")), 1)]
-        self.type("n", *"x", "\t", "\t")
+        self.type("n", *"x", "\t", "\t", "\t")
         self.assertEqual(app.choices(), (["usual model", "opus", "haiku"], 0))  # the last first, and none that failed
         self.type(down)
         self.assertEqual((app.box.pick[2], app.choices()[1]), ("opus", 1))
@@ -173,7 +162,7 @@ class Controls(unittest.TestCase):
         app, box = self.app, lambda: self.app.box.pick
         self.workers()
         app.jobs["b"] = [dict(id=str(n), agent=agent, model=model, created=n, status="completed") for n, (agent, model) in enumerate((("claude", "opus"), ("codex", "gpt")), 1)]
-        self.type("n", *"x", "\t", "\t", orcmail.curses.KEY_DOWN)
+        self.type("n", *"x", "\t", "\t", "\t", orcmail.curses.KEY_DOWN)
         self.assertEqual((app.chosen()[0], box()[2]), ("claude", "opus"))
         def switch(agent):
             app.box.field = "who"
@@ -202,20 +191,19 @@ class Controls(unittest.TestCase):
     def test_a_new_chat_opens_with_or_without_a_message(self):
         self.workers()
         self.app.attach = self.mock()
-        self.assertEqual(self.sent("c", "\r"), ["/a", "chat", "--project", "a", "--request-id", "--agent", "claude", "--machine", "oracle"])
+        self.assertEqual(self.sent("n", "\t", orcmail.curses.KEY_DOWN, "\r"), ["/a", "chat", "--project", "a", "--request-id", "--agent", "claude", "--machine", "oracle"])
         self.assertEqual(self.app.attach.call_args.args[0]["id"], "3")
-        self.assertEqual(self.app.tab, "Chats")
         self.assertEqual(self.app.sel, ("a", "3"))
-        self.assertEqual(self.sent("c", *"hé?", "\r")[-2:], ["--", "hé?"])
+        self.assertEqual(self.sent("n", *"hé?", "\r")[1::9], ["chat", "hé?"])  # the last choice stays
 
     def test_a_chat_needs_a_machine_that_is_on(self):
         self.workers()
-        self.assertIsNone(self.sent("c", "\t", orcmail.curses.KEY_UP, "\r"))
+        self.assertIsNone(self.sent("n", "\t", orcmail.curses.KEY_DOWN, "\t", orcmail.curses.KEY_UP, "\r"))
         self.assertIn("desk is offline", self.app.message)
         self.assertTrue(self.app.box)
         self.type("\x1b")
         self.app.workers = {"a": []}
-        self.assertIsNone(self.sent("c", "\r"))
+        self.assertIsNone(self.sent("n", "\r"))
         self.assertIn("orc init", self.app.message)
 
     def test_an_empty_job_is_not_sent(self):
@@ -230,18 +218,18 @@ class Controls(unittest.TestCase):
             self.app.refresh()
         self.app.jobs = {}
         self.app.arrange()
-        self.type("c")
+        self.type("n")
         self.assertIsNone(self.app.box)
         self.assertIn("orc init", self.app.message)
 
     def test_what_fails_is_kept_and_keeps_its_request(self):
         self.workers()
         requests = []
-        for keys in (("n", *"do it", "\r"), ("\r",), ("\t", orcmail.curses.KEY_DOWN, "\r")):
+        for keys in (("n", *"do it", "\r"), ("\r",), ("\t", "\t", orcmail.curses.KEY_DOWN, "\r")):
             self.sent(*keys, error="offline")
             self.assertIn("offline", self.app.message)
             self.assertEqual(self.app.box.text, "do it")  # one key tries again
-            requests.append(self.app.drafts["job"]["request"])
+            requests.append(self.app.drafts["new"]["request"])
         self.assertEqual(requests[0], requests[1])
         self.assertNotEqual(requests[1], requests[2])  # orc refuses the same request for another agent
 
@@ -265,38 +253,53 @@ class Controls(unittest.TestCase):
         app.loaded("a", [dict(id="1", status="running")], None, before)
         self.assertEqual([j["id"] for j in app.jobs["a"]], ["1", "2"])
 
-    def test_chats_and_jobs_have_their_own_lists(self):
+    def test_jobs_and_chats_are_one_list(self):
         app = self.app
-        app.jobs = {"a": [dict(id=str(n), policy=policy, status=status) for n, (policy, status) in enumerate((
-            ("submitted", "review"), ("chat", "idle"), ("chat", "completed"), ("chat", "running"), ("submitted", "completed")), 1)],
+        app.jobs = {"a": [dict(id=str(n), policy=policy, status=status, created=n) for n, (policy, status) in enumerate((
+            ("submitted", "review"), ("chat", "idle"), ("chat", "completed"), ("chat", "running"), ("submitted", "completed"), ("submitted", "running")), 1)],
                     "b": [dict(id="7", policy="chat", status="stopped", created=9), dict(id="8", policy="submitted", status="completed", created=-1)]}
         names = lambda: [item if isinstance(item, str) else item["id"] for item in app.list]
         app.arrange()
-        self.assertEqual(names(), ["Inbox", "1"])
-        app.press("\t")
-        self.assertEqual(names(), ["b", "7", "a", "4", "2"])  # by project, the newest first
-        self.assertEqual({app.state(j) for j in app.list if isinstance(j, dict)}, {"active", "idle"})
-        self.assertEqual(app.sel, ("b", "7"))
+        self.assertEqual(names(), ["Needs you", "1", "Open", "7", "6", "4", "2"])  # the newest first
+        self.assertEqual([app.state(j) for j in app.list if isinstance(j, dict)], ["to merge", "idle", "working", "open", "idle"])
+        self.assertEqual(app.waiting(), 1)
+        app.press("j")
         app.attach = self.mock()
-        for c in "\rarw":  # there is one thing to do with a chat
+        for c in "\rr":  # there is one thing to do with a chat
             app.press(c)
-        self.assertEqual([c.args[0]["id"] for c in app.attach.call_args_list], ["7"]*4)
+        self.assertEqual([c.args[0]["id"] for c in app.attach.call_args_list], ["7"]*2)
+        app.press("\t")
+        self.assertEqual(names(), ["5", "3", "8"])
         app.press("j")
         app.press("\t")
-        self.assertEqual(names(), ["Jobs", "5", "8", "Chats", "3"])
-        app.press("j")
+        self.assertEqual(app.sel, ("b", "7"))  # each list keeps its place
         app.press("\t")
-        self.assertEqual(names(), ["Inbox", "1"])
-        app.press("\t")
-        self.assertEqual(app.sel, ("a", "4"))  # each list keeps its place
-        app.press("\t")
-        self.assertEqual(app.sel, ("b", "8"))
-        app.press(orcmail.curses.KEY_BTAB)
-        self.assertEqual(app.tab, "Chats")
+        self.assertEqual(app.sel, ("a", "3"))
+
+    def test_enter_goes_one_step_further(self):
+        app = self.app
+        app.attach, app.look_up = self.mock(), self.mock()
+        for job, asks in ((dict(status="review", run_status="review", run="1"), "Talk to the agent of job 1?"),
+                          (dict(status="running", run_status="running", run="1", interactive="0"), "Stop job 1 and talk"),
+                          (dict(status="queued"), "")):
+            app.jobs, app.reading, app.ask = {"a": [dict(job, id="1")], "b": []}, False, None
+            app.arrange()
+            app.press("\r")
+            self.assertTrue(app.reading and not app.ask)
+            app.press("l")  # the arrow alone never talks to an agent
+            self.assertIsNone(app.ask)
+            app.press("\r")
+            self.assertIn(asks, app.ask[0] if asks else app.message)
+        app.attach.assert_not_called()
+        app.reading, app.jobs["a"][0] = False, dict(id="1", status="running", run_status="running", interactive="1")
+        app.arrange()
+        self.assertEqual(app.state(app.job()), "open")  # you talk to it already
+        app.press("\r")
+        app.attach.assert_called_once()
 
     def test_a_chat_goes_to_the_archive(self):
-        app, now = self.app, orcmail.time.time()
-        app.tab, app.act, app.confirm = "Chats", self.mock(), self.mock()
+        app = self.app
+        app.act, app.confirm = self.mock(), self.mock()
         app.jobs = {"a": [dict(id="1", policy="chat", status="idle")], "b": []}
         app.arrange()
         app.press("e")  # nothing stops, so there is nothing to ask
@@ -305,55 +308,47 @@ class Controls(unittest.TestCase):
         app.jobs["a"][0]["status"] = "running"
         app.press("e")
         self.assertIn("Its agent stops", app.confirm.call_args.args[0])
-        app.act.reset_mock()
-        app.windows["a", "1"] = dict(id="@1", text=["hi"], seen=["hi"], moved=now - 9, here=now - 9)
-        app.press("e")  # open, but the agent does nothing
         app.act.assert_called_once()
 
     def work(self, *jobs):
         """One piece of work that took these jobs, each a status, or a status and what the agent wrote."""
-        done = {"asked": ("completed", "completed", "Red or blue?"), "told": ("completed", "completed", "It is 42."), "merged": ("completed", "review", "Merged")}
+        done = {"told": ("completed", "completed", "It is 42."), "merged": ("completed", "review", "Merged")}
         self.app.jobs = {"a": [dict(zip(("status", "run_status", "memo"), done.get(s, (s, s, ""))), id=str(n), run=str(n), policy="submitted", branch="orc/x", created=n,
-                                    prompt=f"Task {n}" + orcmail.CONTINUES.format(n - 1)*(n > 1)) for n, s in enumerate(jobs, 1)], "b": []}
+                                    prompt=f"Task {n}", parent=str(n - 1) if n > 1 else "") for n, s in enumerate(jobs, 1)], "b": []}
         self.app.arrange()
 
     def test_one_piece_of_work_is_one_line(self):
         app = self.app
         app.since = 0
         for jobs, where, state, new in (
-                (["review"], "Inbox", "to merge", True), (["review", "queued"], "Working", "queued", False), (["review", "running"], "Working", "working", False),
-                (["review", "blocked"], "Inbox", "asks you", True), (["review", "blocked", "failed"], "Inbox", "failed", True),
-                (["review", "stopped"], "Inbox", "to merge", False), (["review", "told"], "Inbox", "to merge", True), (["review", "asked"], "Inbox", "asks you", True),
-                (["failed", "merged"], "Archive", "done", False), (["merged", "stopped"], "Archive", "stopped", False), (["merged", "merged", "review"], "Inbox", "to merge", True),
-                (["asked"], "Inbox", "asks you", True), (["asked", "queued"], "Working", "queued", False), (["asked", "merged"], "Archive", "done", False), (["told"], "Inbox", "answered", True)):
+                (["review"], "Needs you", "to merge", True), (["review", "queued"], "Open", "queued", False), (["review", "running"], "Open", "working", False),
+                (["review", "blocked"], "Needs you", "asks you", True), (["review", "blocked", "failed"], "Needs you", "failed", True),
+                (["review", "stopped"], "Needs you", "to merge", False), (["review", "told"], "Needs you", "to merge", True),
+                (["failed", "merged"], "", "done", False), (["merged", "stopped"], "", "stopped", False), (["merged", "merged", "review"], "Needs you", "to merge", True),
+                (["told", "queued"], "Open", "queued", False), (["told", "merged"], "", "done", False), (["told"], "Needs you", "answered", True)):
             with self.subTest(jobs):
-                app.seen, app.tab = {}, "Mail"
+                app.seen, app.archive = {}, not where
                 self.work(*jobs)
-                if where == "Archive":
-                    self.assertEqual(app.list, [])
-                    app.tab, where = "Archive", "Jobs"
-                    app.arrange()
-                self.assertEqual((app.list[0], len(app.list)), (where, 2))
+                self.assertEqual(app.list[:-1], [where]*bool(where))
                 self.assertEqual((app.sel, app.state(app.job()), app.unread(app.job())), (("a", "1"), state, new))
-                self.assertEqual(app.waiting(), where == "Inbox")
+                self.assertEqual(app.waiting(), where == "Needs you")
                 self.assertEqual(app.title(app.job()), "Task 1")
 
     def test_an_answer_stays_until_you_put_it_away(self):
         app = self.app
         app.since = 0
-        for job in "told", "asked":
-            self.work(job)
-            app.saw(app.job())
-            app.arrange()
-            self.assertEqual((app.list[0], app.unread(app.job())), ("Inbox", False))
-            app.press("e")  # nothing to ask orc for
-            self.assertEqual(app.list, [])
-            app.seen = {}
+        self.work("told")
+        app.saw(app.job())
+        app.arrange()
+        self.assertEqual((app.list[0], app.unread(app.job())), ("Needs you", False))
+        app.press("e")  # nothing to ask orc for
+        self.assertEqual(app.list, [])
 
     def test_a_job_that_works_cannot_be_put_away(self):
         self.app.since = 0
         self.work("running")
         self.app.press("e")
+        self.assertIn("Stop job 1?", self.app.ask[0])
         self.assertNotIn("a/1", self.app.seen)  # or its answer would never show
 
     def test_old_jobs_are_not_mail(self):
@@ -364,35 +359,17 @@ class Controls(unittest.TestCase):
     def test_a_reply_goes_to_the_last_that_has_something(self):
         app = self.app
         app.since, app.read = 0, self.mock()
-        chain = lambda: app.work[0]
+        chain = lambda: app.threads[0]
         for jobs, to in ((["review"], "1"), (["review", "told"], "2"), (["review", "stopped"], "1"), (["review", "running"], "2"), (["review", "blocked"], "2"), (["stopped"], "1")):
             self.work(*jobs)
             self.assertEqual(app.latest(chain())["id"], to, jobs)
 
-    def test_only_an_earlier_job_of_the_project_is_continued(self):
+    def test_only_a_job_is_continued(self):
         app = self.app
-        app.jobs = {"a": [dict(id=i, status="review", policy=policy, prompt="x" + orcmail.CONTINUES.format(to)) for i, to, policy in (
-            ("1", "2", "submitted"), ("2", "2", "submitted"), ("3", "9", "submitted"), ("4", "5", "submitted"), ("5", "1", "chat"), ("6", "5", "submitted"))]}
+        app.jobs = {"a": [dict(id=i, status="review", policy=policy, parent=to) for i, to, policy in (
+            ("1", "", "submitted"), ("2", "9", "submitted"), ("3", "", "chat"), ("4", "3", "submitted"), ("5", "4", "submitted"), ("6", "1", "submitted"))]}
         app.arrange()
-        self.assertEqual(sorted(i for _, i in app.order), ["1", "2", "3", "4", "6"])
-
-    def test_what_a_chat_does(self):
-        app, now = self.app, orcmail.time.time()
-        job = dict(id="4", project="a", policy="chat", status="running")
-        self.assertEqual(app.state(job), "active")
-        self.assertEqual(app.state(dict(job, status="failed")), "idle")
-        chat = app.windows["a", "4"] = dict(id="@1", text=["hi"], seen=["hi"], moved=now - 9, here=now - 9)
-        self.assertEqual(app.state(job), "open")
-        chat.update(text=["hi", "th"], moved=now)
-        self.assertEqual(app.state(job), "working")
-        chat.update(moved=now - 9)
-        self.assertEqual(app.state(job), "your turn")
-        chat.update(text=["hi"])
-        self.assertEqual((app.state(job), app.turns()), ("open", 0))
-        chat.update(text=["Trust it?", "❯ 1. No", "  2. Yes"], seen=["Trust it?", "❯ 1. No", "  2. Yes"])
-        self.assertEqual(app.state(job), "your turn")  # you saw it, and it still waits
-        chat.update(inside="1")
-        self.assertEqual(app.state(job), "open")  # you are there
+        self.assertEqual({row[1]: [j["id"] for j in chain] for row, chain in app.chains.items()}, {"1": ["1", "6"], "2": ["2"], "3": ["3"], "4": ["4", "5"]})
 
 
 class Screen(unittest.TestCase):
@@ -408,8 +385,7 @@ class Screen(unittest.TestCase):
         self.tool("ed-test", f'cp "${{@: -1}}" "{self.tmp}/template"\n[[ -e "{self.tmp}/say" ]] || exit 0\n'
                              f'python3 - "${{@: -1}}" "{self.tmp}/say" <<"P"\n'
                              'import sys\np, say = sys.argv[1:]\nopen(p, "a").write(open(say).read())\nP')
-        for name in ("orcmail", "orcchat"):
-            (self.bin/name).symlink_to(HERE/"orcmail")
+        (self.bin/"orcmail").symlink_to(HERE/"orcmail")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("ORC_", "TMUX", "GIT_"))}
         self.env.update(PATH=f"{self.bin}:{self.env['PATH']}", ORC_HOME=str(self.tmp/"state"), ORCMAIL_HOME=str(self.tmp/"mail"),
                         VISUAL="ed-test", TERM="xterm-256color", GIT_CONFIG_GLOBAL="/dev/null", GIT_PAGER="less")
@@ -449,10 +425,10 @@ class Screen(unittest.TestCase):
 
     opened = 0
 
-    def open(self, size=(100, 30), name="orcmail"):
+    def open(self, size=(100, 30)):
         self.opened += 1  # a new tmux each time, the old one may still be closing
         self.tmux("new-session", "-d", "-s", "m", "-x", size[0], "-y", size[1],
-                  f"{self.bin}/{name} 2>{self.tmp}/err; echo LEFT $?; sleep 60")
+                  f"{self.bin}/orcmail 2>{self.tmp}/err; echo LEFT $?; sleep 60")
 
     def screen(self):
         return self.tmux("capture-pane", "-p", "-t", "m")
@@ -494,7 +470,7 @@ class Screen(unittest.TestCase):
         self.job("Look around", '"$ORC_BIN" memo "Nothing odd"', other)
         self.sh(ORC, "run", "Still waiting")
         self.open()
-        s = self.see("Inbox", "Working", "Fix the parser", "Look around", "Still waiting", "● online", gone=("Done", "need you", "needs you", "1 working"))
+        s = self.see("Needs you", "Open", "Fix the parser", "Look around", "Still waiting", "● online", gone=("Done", "need you", "needs you", "1 working"))
         self.assertIn("to merge", s)
         self.assertLess(s.index("Fix the parser"), s.index("Still waiting"))
         self.assertLess(s.index("Look around"), s.index("Still waiting"))
@@ -502,7 +478,7 @@ class Screen(unittest.TestCase):
         s = self.see("All fixed", "Fix the parser", "with care", "1 file changed")
         self.assertEqual(s.count("All fixed"), 1)
         self.keys("q")
-        self.see("Inbox")
+        self.see("Needs you")
         self.keys("q")
         self.see("LEFT 0")
         self.assertEqual((self.tmp/"err").read_text(), "")
@@ -525,7 +501,6 @@ class Screen(unittest.TestCase):
         self.open()
         self.see("Remember me", "No route to host", "● offline", gone=("● online",))
         (self.tmp/"down").unlink()
-        self.keys("u")
         self.see("● online", gone=("No route to host", "● offline"))
 
     def test_small_and_odd_windows(self):
@@ -536,23 +511,23 @@ class Screen(unittest.TestCase):
             self.tmux("resize-window", "-t", "m", "-x", w, "-y", h)
             time.sleep(.4)
             self.keys("Enter", "q", "j", "k")
-        self.see("Inbox", "雪")
+        self.see("Needs you", "雪")
 
     def test_long_list_scrolls(self):
         for n in range(1, 31):
             self.sh(ORC, "run", f"Task number {n}.")
         self.open((80, 12))
-        self.see("Working", "Task number 30.")
+        self.see("Open", "Task number 30.")
         self.keys("G")
         self.see("Task number 1.", gone=("Task number 30.",))
         self.keys("k", "k")
         self.see("Task number 3.")
         self.keys("g")
-        self.see("Working", "Task number 30.")
+        self.see("Open", "Task number 30.")
 
     def test_empty_and_new(self):
         self.open()
-        self.see("No jobs yet")
+        self.see("Nothing waits for you")
 
     # Acting
 
@@ -568,10 +543,10 @@ class Screen(unittest.TestCase):
         self.keys("m")
         self.see("into main?")
         self.keys("y")
-        self.see("Merged job 1", "Nothing waits for you", gone=("Inbox", "Add it"))
+        self.see("Merged job 1", "Nothing waits for you", gone=("Needs you", "Add it"))
         self.assertTrue((self.repo/"made").exists())
-        self.keys("Tab", "Tab")
-        self.assertNotIn("●   1", self.see("Jobs", "Add it", "done"))  # you know what you did yourself
+        self.keys("Tab")
+        self.assertNotIn("●   1", self.see("1  Add it", "done"))  # you know what you did yourself
 
     def test_a_follow_up_takes_the_first_job_with_it(self):
         self.job("Add it", "echo x > made")
@@ -579,16 +554,16 @@ class Screen(unittest.TestCase):
         self.sh(ORC, "worker", "--once", "--agent", "claude,default", "--", "bash", "-c", "echo y > more")
         self.job("Something else", "echo z > other")
         self.open()
-        self.see("Inbox", "Mail 2", "1  Add it", "3  Something else", gone=("More",))
-        self.keys("j", "d")
-        self.see("+x", "+y")  # all that a merge brings, not only the last part
+        self.see("Needs you", "Mail 2", "1  Add it", "3  Something else", gone=("More",))
+        self.keys("j", "Enter")
+        self.see("2 files changed, +2 -0", "+x", "+y")  # all that a merge brings, not only the last part
         self.keys("q")
         self.see("Mail 2")
         self.keys("m")
         self.see("Merge job 1")
         self.keys("y")
-        self.see("Merged job 1", gone=("with it",))
-        self.keys("BTab", "Enter")
+        self.see("Merged job 1")
+        self.keys("Tab", "Enter")
         self.see("demo  1", "Report", "You", "Merged into main", "More")
         self.assertEqual([j["status"] for j in self.rows("log")], ["review", "completed", "completed"])
 
@@ -602,28 +577,26 @@ class Screen(unittest.TestCase):
             self.sh(ORC, "worker", "--once", "--agent", "claude,default", "--", "bash", "-c", f"echo {word} >> song")
         self.sh(ORC, "merge", 1)
         self.open()
-        self.see("Sing two", "Inbox")
+        self.see("Sing two", "Needs you")
         self.keys("m")
         self.see("Merge job 2")
         self.keys("y")
         self.see("Job 2 conflicts with main in song. Let an agent sort it out?  y / n")
         self.assertEqual(self.sh("git", "status", "--porcelain"), "")
         self.keys("y")
-        self.see("An agent sorts it out", "Working", "2  Sing two", "queued", gone=("Inbox", "Sort out"))
+        self.see("An agent sorts it out", "Open", "2  Sing two", "queued", gone=("Needs you", "Sort out"))
         self.sh(ORC, "worker", "--once", "--agent", "claude,default", "--", "bash", "-c",
                 'grep -q "^<<<<<<<" song && sed -i "/^[<=>]\\{7\\}/d" song; "$ORC_BIN" memo "Both sing now"')
-        self.keys("u")
-        self.see("2  Sing two", "to merge", gone=("Working", "Sort out"))
+        self.see("2  Sing two", "to merge", gone=("Open", "Sort out"))
         self.keys("g", "Enter")
-        self.see("demo  2", "Both sing now", "You", "Sort out the conflicts between job 2 and main, in song.", gone=("<<<<", "This continues"))
-        self.keys("q", "d")
-        self.see("+two", gone=("+one", "<<<<"))
+        self.see("demo  2", "Both sing now", "You", "Sort out the conflicts between job 2 and main, in song.", gone=("This continues",))
+        self.see("+two", gone=("+one",))
         self.keys("q")
         self.see("Mail 1")
         self.keys("m")
         self.see("Merge job 2")
         self.keys("y")
-        self.see("Merged job 2", gone=("Inbox", "with it"))
+        self.see("Merged job 2", gone=("Needs you",))
         self.assertEqual({j["status"] for j in self.rows("log")}, {"completed"})
         self.assertIn("Merge job 3: Sort out the conflicts between job 2 and main, in song.", self.sh("git", "log", "-1", "--format=%s"))
         self.assertEqual((self.repo/"song").read_text(), "la\none\ntwo\n")
@@ -647,7 +620,7 @@ class Screen(unittest.TestCase):
         self.keys("e")
         self.see("Close")
         self.keys("y")
-        self.see("Closed job 1", gone=("Inbox",))
+        self.see("Closed job 1", gone=("Needs you",))
         self.assertEqual(self.rows("show", 1)[0]["status"], "completed")
 
     def test_answer_an_agent_that_waits(self):
@@ -673,39 +646,37 @@ class Screen(unittest.TestCase):
         self.see("Reply to 1", "Added made")
         self.write("Now add a test")
         self.keys("Enter")
-        self.see("An agent goes on with job 1", "Working", "1  Add it", "queued", gone=("Now add a test", "Inbox"))  # back in the list, where you were
+        self.see("An agent goes on with job 1", "Open", "1  Add it", "queued", gone=("Now add a test", "Needs you"))  # back in the list, where you were
         job = self.rows("show", 2)[0]
         self.assertEqual(job["base"], self.sh("git", "rev-parse", self.rows("show", 1)[0]["branch"]).strip())
         for part in ("Now add a test", "Add it", "Added made"):
             self.assertIn(part, job["prompt"])
         self.assertTrue(job["prompt"].startswith("Now add a test"))
         self.keys("Enter")
-        s = self.see("You", "Now add a test", "default", "Added made", "q back", gone=("This continues",))
+        s = self.see("You", "Now add a test", "Added made", "q back", gone=("This continues",))
         self.assertLess(s.index("Now add a test"), s.index("Added made"))  # the newest first
         self.keys("r")
         self.see("Reply to 1   Add it")
         self.keys("Escape")
-        self.see("Added made", "q back", gone=("Reply to 1", "Working"))
+        self.see("Added made", "q back", gone=("Reply to 1", "Open"))
 
-    def test_a_question_at_the_end_waits_for_you(self):
+    def test_an_answer_waits_for_you(self):
         self.open()
-        self.see("No jobs yet", "● online")
+        self.see("Nothing waits for you", "● online")
         self.job("Pick a color", '"$ORC_BIN" memo "I changed nothing. Red or blue?"')
         self.job("Count", '"$ORC_BIN" memo "There are 42."')
-        self.keys("u")
-        self.see("Mail 2", "Inbox", "asks you", "answered", gone=("Archive ",))
-        self.keys("G", "Enter")
+        self.see("Mail 2", "Needs you", "Pick a color", "Count", "answered")
+        self.keys("g", "Enter")
         self.see("There are 42.", "e archive")
         self.keys("q")
         self.see("Mail 2", "answered", gone=("There are",))
         self.keys("e")
-        self.see("Mail 1", "Inbox", "Pick a color", "asks you", gone=("Count",))
-        self.keys("g", "r")
+        self.see("Mail 1", "Pick a color", gone=("Count",))
+        self.keys("r")
         self.write("Blue")
         self.keys("Enter")
-        self.see("An agent goes on with job 1", "Working", "1  Pick a color", gone=("Inbox", "Blue"))
+        self.see("An agent goes on with job 1", "Open", "1  Pick a color", gone=("Needs you", "Blue"))
         self.sh(ORC, "worker", "--once", "--agent", "claude,default", "--", "bash", "-c", 'echo blue > color')
-        self.keys("u")
         self.see("Mail 1", "1  Pick a color", "to merge")
 
     def test_a_reply_that_came_to_nothing_leaves_what_was_there(self):
@@ -722,14 +693,14 @@ class Screen(unittest.TestCase):
         self.write("Try again")
         self.keys("Enter")
         self.see("queued", "1  Add it")
-        self.keys("s")
+        self.keys("e")
         self.see("Stop job 1?")
         self.keys("y")
         self.see("1  Add it", "to merge", gone=("queued",))
         self.keys("e")
         self.see("Close job 1 without merging?")
         self.keys("y")
-        self.see("Closed job 1", gone=("Inbox",))
+        self.see("Closed job 1", gone=("Needs you",))
         self.assertNotIn("review", {j["status"] for j in self.rows("log")})
 
     def test_a_reply_that_fails_is_kept(self):
@@ -752,12 +723,12 @@ class Screen(unittest.TestCase):
         self.open()
         self.see("First")
         self.keys("n")
-        self.see("New job", "claude on", "usual model", "First", "enter start")  # the list stays
+        self.see("New   job   claude on", "usual model", "First", "enter start")  # the list stays
         self.write("Write docs")
         self.keys("C-j", "C-j")
         self.write("for everything")
         self.keys("Enter")
-        self.see("Started job 2", "Working", "Write docs", "First", gone=("New job",))
+        self.see("Started job 2", "Open", "Write docs", "First", gone=("New   job",))
         job = self.rows("show", 2)[0]
         self.assertEqual((job["project"], job["prompt"], job["agent"]), ("demo", "Write docs\n\nfor everything", "claude"))
 
@@ -766,91 +737,16 @@ class Screen(unittest.TestCase):
         self.sh(ORC, "worker", "--once", "--agent", "claude", "--", "true")
         self.open()
         self.see("First", "● online")
-        self.keys("n", "Tab", "Tab")
-        self.see("New job", "usual model   haiku", "enter start")
+        self.keys("n", "Tab", "Tab", "Tab")
+        self.see("New   job", "usual model   haiku", "enter start")
         self.keys("Down")
-        self.see_row("New job", "claude", "haiku")
+        self.see_row("New   job", "claude", "haiku")
         self.keys("Tab")
         self.see("What should the agent do?", gone=("usual model",))
         self.write("Second")
         self.keys("Enter")
         self.see("Started job 2")
         self.assertEqual(self.rows("show", 2)[0]["model"], "haiku")
-
-    def test_try_before_you_merge(self):
-        self.job("Add it", "echo x > made")
-        (self.repo/"mine").write_text("later\n")  # main went on
-        self.sh("git", "add", ".")
-        self.sh("git", "commit", "-qm", "Later")
-        self.open()
-        self.see("Add it", "● online")
-        self.keys("t")
-        self.see("demo  try 1  Add it", "ctrl-q back", "with job 1 merged", seconds=20)
-        self.write("cat made mine; echo junk > junk; echo in ${PWD##*mail/}")
-        self.keys("Enter")
-        self.see("x\nlater", "in try/demo/1")
-        self.keys("C-q")
-        self.see("Inbox", "to merge", gone=("junk",))
-        self.assertFalse((self.repo/"made").exists() or (self.repo/"junk").exists())
-        self.assertEqual(self.sh("git", "status", "--porcelain"), "")
-        self.keys("t")
-        self.see("in try/demo/1", "ctrl-q back")  # it stayed open
-        self.keys("C-q")
-        self.see("Inbox")
-        folder = self.tmp/"mail/try/demo/1"
-        self.assertTrue((folder/"junk").exists())
-        self.keys("m")
-        self.see("Merge job 1")
-        self.keys("y")
-        self.see("Merged job 1", gone=("Inbox",))
-        end = time.time() + 5
-        while folder.exists() and time.time() < end:
-            time.sleep(.05)
-        self.assertFalse(folder.exists())
-        self.assertEqual(len(self.sh("git", "worktree", "list").splitlines()), 2)  # ours, and that of the job
-        self.keys("BTab")
-        self.see("Jobs", "Add it")
-        self.keys("t")
-        self.see("already in your project")
-
-    def test_what_you_change_while_you_try_is_kept(self):
-        self.job("Add it", "echo x > made")
-        self.open()
-        self.see("Add it", "● online")
-        self.keys("t")
-        self.see("ctrl-q back", "with job 1 merged", seconds=20)
-        self.write("echo y > made; exit")
-        self.keys("Enter")
-        self.see("Inbox", gone=("ctrl-q back",))
-        self.keys("e")
-        self.see("Close job 1")
-        self.keys("y")
-        self.see("Your own changes are still in", "try/demo/1")
-        self.assertEqual((self.tmp/"mail/try/demo/1/made").read_text(), "y\n")
-
-    def test_try_shows_the_next_version_and_one_with_conflicts(self):
-        self.job("Add it", "echo one > made")
-        self.open()
-        self.see("Add it", "● online")
-        self.keys("t")
-        self.see("ctrl-q back", "with job 1 merged", seconds=20)
-        self.keys("C-q")
-        self.sh(ORC, "reply", 1, "More")
-        self.keys("u")
-        self.see("queued")
-        self.keys("t")
-        self.see("still working")
-        self.sh(ORC, "worker", "--once", "--agent", "claude,default", "--", "bash", "-c", "echo two > made")
-        (self.repo/"made").write_text("mine\n")
-        self.sh("git", "add", ".")
-        self.sh("git", "commit", "-qm", "Mine")
-        self.keys("u")
-        self.see("to merge")
-        self.keys("t")
-        self.see("without the last changes", "conflicts", "ctrl-q back", seconds=20)
-        self.write("cat made")
-        self.keys("Enter")
-        self.see("two")
 
     def test_what_you_do_not_send_waits_for_you(self):
         self.job("First", "true")
@@ -870,7 +766,7 @@ class Screen(unittest.TestCase):
         self.keys("Enter")
         self.see("Started job 2", "Half a thought")
         self.keys("n")
-        self.see("New job", gone=("Half a thought▏",))
+        self.see("New   job", gone=("Half a thought▏",))
         self.assertEqual(self.rows("show", 2)[0]["prompt"], "Half a thought")
 
     def test_pasted_lines_are_text(self):
@@ -878,10 +774,10 @@ class Screen(unittest.TestCase):
         self.open()
         self.see("First")
         self.keys("n")
-        self.see("New job")
+        self.see("New   job")
         self.tmux("set-buffer", "one\ntwo m e y\n")
         self.tmux("paste-buffer", "-p", "-r", "-t", "m")
-        self.see("one", "two m e y", "New job")
+        self.see("one", "two m e y", "New   job")
         self.keys("Enter")
         self.see("Started job 2")
         self.assertEqual(self.rows("show", 2)[0]["prompt"], "one\ntwo m e y")
@@ -905,8 +801,8 @@ class Screen(unittest.TestCase):
         self.job("Look around", '"$ORC_BIN" memo "Nothing odd"; echo x > a')
         self.job("Add it", 'seq 80 | sed "s/$/. step/" > made; "$ORC_BIN" memo "$(cat made)"')
         self.open((160, 30))
-        s = self.see("Inbox", "Look around", "Report", "1. step", "1 file changed")
-        self.assertRegex(s, r"Inbox .*│")
+        s = self.see("Needs you", "Look around", "Report", "1. step", "1 file changed")
+        self.assertRegex(s, r"Needs you .*│")
         self.keys("Space")
         self.see("30. step", "Look around", gone=("  1. step",))  # without leaving the list
         self.keys("Enter", "G")
@@ -922,22 +818,9 @@ class Screen(unittest.TestCase):
                              env=self.env, cwd=self.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.kill(), p.wait()))
         self.open((160, 30))
-        self.see("Count", "Working", "step one", "live")
-        self.see("Inbox", "All counted", gone=("step one",), seconds=15)  # its report takes the place
+        self.see("Count", "Open", "step one", "live")
+        self.see("Needs you", "All counted", gone=("step one",), seconds=15)  # its report takes the place
 
-    def test_diff_opens_and_returns(self):
-        self.job("Add it", "echo hello-made > made")
-        self.open()
-        self.see("Add it")
-        self.keys("d")
-        self.see("+hello-made", "changes of 1", "q back")
-        self.keys("q")
-        self.see("Inbox", gone=("+hello-made",))
-        for key in ("d", "d"):
-            self.keys(key)
-            self.see("+hello-made")
-            self.keys("C-q")
-            self.see("Inbox", gone=("+hello-made",))
     def test_the_live_view_scrolls_and_goes_on(self):
         go = self.tmp/"go"
         self.sh(ORC, "run", "Count")
@@ -947,46 +830,72 @@ class Screen(unittest.TestCase):
         self.addCleanup(lambda: (p.kill(), p.wait()))
         self.open()
         self.see("Count", "● online")
-        self.keys("w")
-        self.see("line 200.", "live", "G live")
+        self.keys("Enter")
+        self.see("line 200.", "live", gone=("G live",))
         self.keys("k")
-        self.see("line 199.", "earlier", gone=("line 200.",))
+        self.see("line 199.", "earlier", "G live", gone=("line 200.",))
         self.keys("g")
         self.see("line 1.", gone=("line 199.",))
         go.touch()
         p.wait(20)
-        self.see("line 1.", "ended", gone=("line 201.",))  # what comes in does not move it
+        self.see("The agent wrote no report", "Count", gone=("line 1.",))  # it ended, so its report is next
+        self.keys("q")
+        self.see("Mail", "Count", "answered")
+
+    def test_what_comes_in_does_not_move_what_you_read(self):
+        self.sh(ORC, "run", "Count")
+        p = subprocess.Popen([ORC, "worker", "--once", "--", "bash", "-c", "seq -f 'line %g.' 200; sleep 3; seq -f 'line %g.' 201 300; echo '> the end'; sleep 30"],
+                             env=self.env, cwd=self.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (p.terminate(), p.wait(20)))
+        self.open()
+        self.see("Count", "● online")
+        self.keys("Enter")
+        self.see("line 200.", "live")
+        self.keys("g")
+        self.see("line 1.", "earlier")
+        time.sleep(5)
+        self.see("line 1.", "earlier", gone=("line 201.",))
         self.keys("G")
-        self.see("line 300.", "the end")
+        self.see("line 300.", "the end", "live")
         self.tmux("resize-window", "-t", "m", "-x", "60", "-y", "20")
         self.see("line 300.", "the end")
-        self.keys("q")
-        self.see("Mail", "Count", gone=("line 300.",))
-        self.keys("w")  # and later
-        self.see("line 300.", "ended")
+
+    def test_a_failed_job_shows_the_end_of_its_output(self):
+        self.job("Break", "seq -f 'step %g.' 100; echo 'No such module' >&2; exit 4")
+        self.open()
+        self.see("Break", "failed")
+        self.keys("Enter")
+        self.see("What happened", "exit 4", "The end of its output", "step ")
+        self.keys("G")
+        self.see("step 100.", "No such module")
 
     def test_the_foot_shows_what_matters_here(self):
         self.job("Add it", "echo x > made")
         self.open((80, 24))
-        self.see("enter read", "n job", "c chat", "tab chats", "? keys", "q quit", "● online", gone=("m merge",))
+        self.see("enter read", "n new", "tab archive", "? keys", "q quit", "● online", gone=("m merge",))
         self.keys("Enter")
-        self.see("Report", "r reply", "d diff", "t try", "w output", "m merge", "e close", "q back", gone=("s stop",))
+        self.see("Report", "enter talk to it", "r reply", "m merge", "e close", "q back", gone=("e stop",))
         self.keys("?")
-        self.see("take over a job", "check now", gone=("Report",))
+        self.see("talk to its agent", "the archive, and back", gone=("Report",))
         self.keys("q")
-        self.see("Report", gone=("check now",))
+        self.see("Report", gone=("the archive, and back",))
 
     def chats(self, code):
         p = subprocess.Popen([ORC, "worker", "--name", "laptop", "--chats", "--agent", "claude", "--", "bash", "-c", code],
                              env=self.env, cwd=self.repo, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (p.terminate(), p.wait(20)))
 
+    def chat(self):
+        """n, and a chat instead of a job. The next time it is one already."""
+        self.keys("n", "Tab", "Down", "Tab", "Tab", "Tab")
+        self.see("New   chat", "Your first message")
+
     def test_a_chat_stays_open_behind_the_list(self):
         self.chats('echo "CHATTING $ORC_PROMPT"; read -r')
         self.open()
-        self.see("No jobs yet", "● online")
-        self.keys("c")
-        self.see("New chat", "claude on laptop", "enter open")
+        self.see("Nothing waits for you", "● online")
+        self.chat()
+        self.see("New   chat   claude on laptop", "enter open")
         self.write("why? #(touch pwned) %H #[reverse]")
         self.keys("Enter")
         s = self.see("CHATTING why?", "demo  1  why? #(touch pwned) %H #[reverse]", "ctrl-q back", seconds=20)
@@ -997,61 +906,31 @@ class Screen(unittest.TestCase):
             s = self.see("CHATTING why?", "ctrl-q back")
             self.assertNotIn("[orc-", s)
         self.keys("C-q")
-        self.see("Chats", "why?", "open", gone=("ctrl-q back", "Working"))
+        self.see("Open", "why?", "open", gone=("ctrl-q back",))
         (self.tmp/"down").touch()  # it is still open, so nothing has to connect
         self.keys("Enter")
         self.see("CHATTING why?", "ctrl-q back", seconds=1)
         (self.tmp/"down").unlink()
         self.keys("C-b", "d")  # tmux's own way out
-        self.see("why?", "active", gone=("CHATTING",))
+        self.see_row("1  why?", "open")
         self.keys("Enter")
         self.see("CHATTING why?")
         self.keys("Enter")  # its agent ends, and the chat stays
-        self.see("why?", "idle", gone=("active", "CHATTING"))
+        self.see("why?", "idle", gone=("CHATTING",))
         self.keys("Enter")
         self.see("CHATTING", gone=("CHATTING why?",))
         self.keys("C-q")
         self.see("why?", "open")
-        self.keys("s")
-        self.see("Stop chat 1?")
-        self.keys("y")
-        self.see_row("why?", "idle")
         self.assertFalse((self.repo/"pwned").exists())
         self.keys("q")
         self.see("LEFT 0")
-
-    def test_a_chat_says_when_it_is_your_turn(self):
-        self.chats('echo READY; read -r; for i in 1 2 3 4 5 6; do echo "step $i"; sleep .5; done; echo ANSWER; read -r')
-        self.open((160, 30))
-        self.see("● online")
-        self.keys("c", "Enter")
-        self.see("READY", seconds=20)
-        self.keys("go", "Enter")
-        self.see("step 1")
-        self.keys("C-q")
-        self.see("working", "step 2", "Mail")  # beside the list you see what it does
-        self.see("your turn", "ANSWER", "Chats 1", gone=("working",))
-        self.keys("Enter")
-        self.see("ctrl-q back")
-        time.sleep(1)
-        self.keys("C-q")
-        self.see("open", gone=("your turn", "Chats 1"))
-
-    def test_a_chat_that_asks_for_a_choice_is_your_turn(self):
-        self.chats('printf "Trust it?\\n\\n > No, exit\\n   Yes\\n\\n enter to confirm, esc to cancel\\n"; read -r')
-        self.open()
-        self.see("● online")
-        self.keys("c", "Enter")
-        self.assertNotIn("need", self.see("Trust it?", "ctrl-q back", seconds=20))
-        time.sleep(.6)
-        self.keys("C-q")
-        self.see("Chats 1", "your turn")
 
     def test_chats_have_a_name_and_a_last_screen(self):
         self.chats('printf "> "; read -r a; echo "answer to $a"; printf "> "; read -r')
         self.open((160, 30))
         self.see("● online")
-        self.keys("c", "Enter")
+        self.chat()
+        self.keys("Enter")
         self.see("ctrl-q back", ">", seconds=20)
         self.write("What is this?")
         self.keys("Enter")
@@ -1061,15 +940,15 @@ class Screen(unittest.TestCase):
         self.see("1  What is this?")
         self.keys("q")
         self.see("LEFT 0")
-        self.open((160, 30), "orcchat")
-        self.see("1  What is this?", "active", "answer to What is this?")
+        self.open((160, 30))
+        self.see("1  What is this?", "open", "answer to What is this?")
 
     def test_archive_a_chat_and_go_on_with_it(self):
         self.chats('echo READY; read -r')
         self.open()
         self.see("● online")
         for n in 1, 2:
-            self.keys("c")
+            self.chat() if n == 1 else self.keys("n")
             self.write(f"talk {n}")
             self.keys("Enter")
             self.see("READY", "ctrl-q back", seconds=20)
@@ -1078,13 +957,14 @@ class Screen(unittest.TestCase):
         self.keys("e")
         self.see("Archived chat 2", "talk 1", gone=("talk 2",))
         self.keys("Tab")
-        self.see("talk 2", "archived", "tab mail", gone=("talk 1",))
+        self.see("talk 2", "closed", "tab mail", gone=("talk 1",))
         self.keys("Enter")
         self.see("READY", "ctrl-q back", seconds=20)
         self.keys("C-q")
-        self.see("talk 1", "talk 2", "open", "tab archive", gone=("archived",))  # back with the others
-        time.sleep(2.5)
-        self.keys("e")  # its agent only waits, so there is nothing to ask
+        self.see("talk 1", "talk 2", "open", "tab archive", gone=("closed",))  # back with the others
+        self.keys("e")
+        self.see("Archive chat 2? Its agent stops")
+        self.keys("y")
         self.see("Archived chat 2", gone=("talk 2",))
         time.sleep(6)
         self.see("talk 1", gone=("talk 2",))
@@ -1095,18 +975,42 @@ class Screen(unittest.TestCase):
         self.sh(ORC, "merge", 1)
         self.open()
         self.see("Nothing waits for you", "● online")
-        self.keys("BTab")
-        self.see("Jobs", "1  Add it", "done")
+        self.keys("Tab")
+        self.see("1  Add it", "done")
         self.keys("r")
         self.write("More")
         self.keys("Enter")
-        self.see("Working", "1  Add it", "queued", "An agent goes on with job 1")
+        self.see("Open", "1  Add it", "queued", "An agent goes on with job 1")
+
+    def test_an_open_chat_is_stopped_and_merged(self):
+        self.chats('echo x > made; echo READY; sleep 60')
+        self.open()
+        self.see("● online")
+        self.chat()
+        self.keys("Enter")
+        self.see("READY", "ctrl-q back", seconds=20)
+        self.keys("C-q", "m")
+        self.see("Merge chat 1 into main? Its agent stops first.")
+        self.keys("y")
+        self.see("Merged chat 1", "idle", seconds=30)
+        self.assertTrue((self.repo/"made").exists())
+
+    def test_talk_to_the_agent_of_a_finished_job(self):
+        self.job("Add it", "echo x > made")
+        self.chats('echo "TALKING $ORC_RESUME"; read -r')
+        self.open()
+        self.see("Add it", "● online")
+        self.keys("Enter", "Enter")
+        self.see("Talk to the agent of job 1?")
+        self.keys("n")
+        self.see("q back", gone=("Talk to",))
 
     def test_a_merged_chat_stays_open(self):
         self.chats('echo READY; read -r; echo x > made; [ -e ../again ] || { touch ../again; exit; }; read -r')
         self.open()
         self.see("● online")
-        self.keys("c", "Enter")
+        self.chat()
+        self.keys("Enter")
         self.see("READY", seconds=20)
         self.keys("Enter")
         self.see_row("Chat ", "idle")
@@ -1120,7 +1024,8 @@ class Screen(unittest.TestCase):
         self.chats('echo READY; read -r')
         self.open()
         self.see("● online")
-        self.keys("c", "Enter")
+        self.chat()
+        self.keys("Enter")
         self.see("READY", "ctrl-q back", gone=("1 needs you",), seconds=20)
         self.job("Add it", "echo x > made")
         self.see("READY", "1 needs you", seconds=20)
@@ -1130,11 +1035,12 @@ class Screen(unittest.TestCase):
         temporary = self.tmp/"t"
         temporary.mkdir()
         self.env["TMPDIR"] = str(temporary)
-        running = lambda: subprocess.run(["pgrep", "-fc", f"{self.tmp}/bin/(orcchat --inside|orc attach)"], capture_output=True, text=True).stdout.strip()
-        for quit in (lambda: (self.keys("C-q"), self.see("Chats"), self.keys("q"), self.see("LEFT 0")), lambda: self.tmux("kill-server")):
-            self.open(name="orcchat")
+        running = lambda: subprocess.run(["pgrep", "-fc", f"{self.tmp}/bin/(orcmail --inside|orc attach)"], capture_output=True, text=True).stdout.strip()
+        for quit in (lambda: (self.keys("C-q"), self.see("Mail"), self.keys("q"), self.see("LEFT 0")), lambda: self.tmux("kill-server")):
+            self.open()
             self.see("● online")
-            self.keys(*(["c"] if quit.__code__.co_names[0] == "keys" else []), "Enter")
+            self.chat() if quit.__code__.co_names[0] == "keys" else None
+            self.keys("Enter")
             self.see("READY", seconds=20)
             quit()
             end = time.time() + 5
@@ -1147,38 +1053,38 @@ class Screen(unittest.TestCase):
         self.job("Add it")  # its worker is known, and takes no chats
         self.open()
         self.see("Add it", "● online")
-        self.keys("c", "Enter")
+        self.chat()
+        self.keys("Enter")
         self.see("Waiting for the agent to start")
         self.keys("C-q")
-        self.see("Chats", "open")
+        self.see_row("Chat", "waiting")
 
     def test_close_failed_jobs(self):
         for n in (1, 2, 3):
             self.job(f"Break {n}", "echo x > made; exit 1")
         self.open()
-        self.see("Inbox", "Break 3", "failed", "● online")
+        self.see("Needs you", "Break 3", "failed", "● online")
         for n in (3, 2, 1):  # the cursor goes to the next one by itself
             self.keys("e")
             self.see(f"Close job {n} without merging?")
             self.keys("y")
             self.see(f"Closed job {n}")
-        self.see("Nothing waits for you", gone=("Inbox",))
-        self.keys("Tab", "Tab")
+        self.see("Nothing waits for you", gone=("Needs you",))
+        self.keys("Tab")
         self.see("Break 1", "Break 2", "Break 3", "stopped")
 
     def test_what_changed_while_open_shows_up(self):
         self.open()
-        self.see("No jobs yet")
+        self.see("Nothing waits for you")
         self.job("Fresh", "echo x > made")
-        self.keys("u")
-        self.see("Fresh", "Inbox")
+        self.see("Fresh", "Needs you")
 
     # Speed and privacy
 
     def test_fast_and_private(self):
         self.job("Add it", "echo x > made")
         self.open()
-        self.see("Add it", "Inbox")
+        self.see("Add it", "Needs you")
         self.keys("q")
         self.see("LEFT 0")
         self.tmux("kill-server")
@@ -1188,8 +1094,8 @@ class Screen(unittest.TestCase):
         self.see("Add it")
         self.assertLess(time.time() - start, .8)
         start = time.time()
-        self.keys("c")
-        self.see("New chat", "claude on")
+        self.keys("n")
+        self.see("New   job   claude on")
         self.assertLess(time.time() - start, .5)
         mail = self.tmp/"mail"
         for path in (mail, *mail.rglob("*")):

@@ -125,7 +125,7 @@ Row follow_up(const Client &c, const Row &t, const string &text) {
   auto part = [](const string &title, const string &body) {
     return body.empty() ? "" : "\n\n" + title + ":\n" + clip(body, 16000);
   };
-  return {{"agent", t.at("agent")}, {"model", t.at("model")}, {"machine", machine}, {"tags", tags},
+  return {{"parent", t.at("id")}, {"agent", t.at("agent")}, {"model", t.at("model")}, {"machine", machine}, {"tags", tags},
           {"base", tip.empty() ? git(".", {"rev-parse", "HEAD"}) : tip}, {"branch", tip.empty() ? "" : branch},
           {"prompt", text + "\n\n---\nThis continues earlier job " + t.at("id") + "." +
                          (tip.empty() ? "" : " Its changes are already in the commit you start from.") +
