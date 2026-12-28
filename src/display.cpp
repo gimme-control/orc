@@ -1356,7 +1356,8 @@ const std::vector<Command> &commands() {
        "  --local   do not use the server",
        "orc init"},
       {"chat", "Start", "[MESSAGE]", "Talk to an agent, in its own worktree and branch",
-       "orc chat [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--request-id KEY] [MESSAGE]",
+       "orc chat [--from ID] [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--request-id KEY] [MESSAGE]",
+       "  --from ID   new chat from saved work, prompt and report. No private harness transcript.\n"
        "It stays until you close it. Leave with Ctrl-b d and return with orc attach ID, from any computer\n"
        "that uses the same server. An agent nobody talks to ends after an hour. The conversation stays.",
        "orc chat \"How does the parser work?\""},
@@ -1379,8 +1380,16 @@ const std::vector<Command> &commands() {
       {"retry", "Start", "ID", "Run a finished, failed or stopped job again", "orc retry ID",
        "Starts over with the same prompt. It can use model usage again.",
        "orc retry 12"},
-      {"status", "Look", "", "What needs you, what is running, free machines", "orc status [--verbose]",
-       "Running orc on its own in a project shows the same summary.", "orc status"},
+      {"status", "Look", "", "What needs you, what is running, free machines", "orc status [--brief] [--verbose]",
+       "  --brief   active project titles only. Automatic inside an agent.", "orc status"},
+      {"usage", "Look", "", "Project usage by harness, model and worker", "orc usage [--json]",
+       "Elapsed time includes idle chat time. Tokens are reported only by compatible harnesses.", "orc usage"},
+      {"title", "More", "ID TEXT", "Share a short assignment title in this project", "orc title ID TEXT",
+       "Other agents can see this title in status. Empty text clears it.", "orc title 12 'Fix parser'"},
+      {"workspace", "Look", "ID [TOOL]", "Open the session worktree on its worker",
+       "orc workspace ID [shell|files|search|edit|diff|path]",
+       "Default shell. Edit opens NOTES.md. Diff includes uncommitted tracked edits. Path supports --json.",
+       "orc workspace 12 files"},
       {"log", "Look", "[--limit N]", "All jobs, newest first", "orc log [--limit N]",
        "A terminal shows the newest 20. Piped output and --json list every job unless --limit is given.",
        "orc log --limit 50"},
@@ -1532,9 +1541,54 @@ string error_text(const string &message) {
   return out;
 }
 
+// Scale by elapsed time, not tokens. A missing token count is not a zero.
+static void render_usage(std::ostream &out, const Style &st, const Rows &rows) {
+  if (rows.empty()) {
+    out << "No runs yet.\n";
+    return;
+  }
+  out << "Elapsed time includes idle time. Tokens are reported input / output.\n";
+  const long largest = std::max(1L, to_long(rows.front().at("seconds")));
+  const int width = std::clamp(st.width / 5, 4, 28);
+  auto tokens = [](const Row &r) {
+    return double(to_long(r.at("input_tokens"))) + to_long(r.at("output_tokens"));
+  };
+  double peak = 1;
+  for (const auto &r : rows)
+    peak = std::max(peak, tokens(r));
+  auto bar = [&](double fraction, const string &color) {
+    const int n = fraction > 0 ? std::clamp(int(fraction * width), 1, width) : 0;
+    return paint(st, color, pad(string(n, '#'), width));
+  };
+  for (const auto &r : rows) {
+    const auto seconds = to_long(r.at("seconds"));
+    out << paint(st, "1", clean(r.at("agent"), false)) << "  "
+        << (r.at("model").empty() ? "default" : clean(r.at("model"), false)) << " @ " << clean(r.at("worker"), false)
+        << "   runs " << r.at("runs") << "   active " << r.at("active") << '\n'
+        << "  time    " << bar(double(seconds) / largest, "36") << "  " << span(seconds) << '\n'
+        << "  tokens  " << bar(tokens(r) / peak, "32") << "  ";
+    if (r.at("metered") == "0")
+      out << "unreported";
+    else
+      out << r.at("input_tokens") << " / " << r.at("output_tokens") << "  (" << r.at("metered") << "/"
+          << r.at("runs") << " measured)";
+    out << '\n';
+  }
+}
+
 void render(std::ostream &out, const Style &st, const View &v, const Rows &rows) {
   const string &op = v.op;
-  if (op == "list")
+  if (op == "usage")
+    render_usage(out, st, rows);
+  else if (op == "active") {
+    if (rows.empty())
+      out << "No shared assignments.\n";
+    for (const auto &r : rows)
+      out << fit(clean(r.at("id") + "  " + pad(r.at("status"), 9) + " " + r.at("agent") + "  " + r.at("title"), false),
+                 st.width, st.unicode) << '\n';
+  } else if (op == "title")
+    out << (rows.at(0).at("title").empty() ? "Title cleared.\n" : "Title shared with project agents.\n");
+  else if (op == "list")
     render_list(out, st, v, rows);
   else if (op == "show")
     render_show(out, st, v, rows);

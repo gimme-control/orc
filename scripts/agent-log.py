@@ -49,6 +49,27 @@ def remember(session):
         (folder / "session").write_text(session)
 
 
+# Only collect counts explicitly reported by the harness.
+tokens = [0, 0]
+measured = False
+
+
+def meter(e):
+    global measured
+    kind = e.get("type")
+    if kind == "step_finish":
+        data = (e.get("part") or {}).get("tokens") or {}
+        pair = data.get("input"), data.get("output")
+    elif kind in ("result", "turn.completed"):
+        data = e.get("usage") or {}
+        pair = data.get("input_tokens"), data.get("output_tokens")
+    else:
+        return
+    if all(type(n) is int and 0 <= n <= 2147483647 for n in pair):
+        measured = True
+        tokens[:] = [a + b for a, b in zip(tokens, pair)]
+
+
 def event(e):
     global result, last, until
     kind, item, part = e.get("type"), e.get("item") or {}, e.get("part") or {}
@@ -133,6 +154,7 @@ for line in agent.stdout:
         out(text.rstrip("\n"))
         continue
     try:
+        meter(e)
         event(e)
     except (KeyError, TypeError, AttributeError):
         pass  # an event this version does not know
@@ -141,6 +163,8 @@ code = agent.wait()
 with open(folder / "memo", "wb") as f:
     data = (result or last).encode("utf-8", "replace") if result or last else raw.rstrip()
     f.write(data[-LIMIT:].decode("utf-8", "ignore").encode())
+if measured and max(tokens) <= 2147483647:
+    (folder / "tokens").write_text(f"{tokens[0]} {tokens[1]}")
 if code and (why := refused(tail)):
     (folder / "hold").write_text(f"{int(why[0])} {why[1]}\n")
 sys.exit(code if code >= 0 else 128 - code)

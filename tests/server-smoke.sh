@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One job through the real isolation, on a server that `orc login` has set up. It uses a
+# One job under the login account, on a server that `orc login` has set up. It uses a
 # throwaway project, and a program instead of an agent.
 #   server-smoke.sh [ORC]
 set -euo pipefail
@@ -19,8 +19,15 @@ git clone -q --bare . "$base/origin.git"
 git remote add origin "$base/origin.git"
 "$orc" init smoke --local
 cp -r "$root/scripts" "$base/"
-cat > "$base/scripts/agents/smoke" <<EOF
-job=(bash -ec 'test -z "\${ORC_MAIL:-}"; test ! -r $HOME/.ssh/authorized_keys; test ! -w ../..; cat >/dev/null; echo checked > smoke.txt; echo passed')
+cat > "$base/scripts/agents/smoke" <<'EOF'
+job=(bash -ec '
+  test "$(id -un)" = "$1"
+  test -n "$ORC_MAIL"
+  "$ORC_BIN" status | grep -F "server smoke" >/dev/null
+  cat >/dev/null
+  echo checked > smoke.txt
+  echo passed
+' _ "$(stat -c %U "$ORC_HOME")")
 EOF
 "$orc" run "server smoke"
 unit=orc-smoke-$(basename "$base" | tr . -)
@@ -28,8 +35,8 @@ sudo -n systemd-run --quiet --wait --pipe --collect --unit="$unit" \
   --uid="$(id -un)" --working-directory="$PWD" \
   --setenv=ORC_HOME="$ORC_HOME" --setenv=ORC_UNIT="$unit.service" \
   --setenv=HOME="$HOME" --setenv=PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-  "$orc" worker --agent smoke --drain --push --timeout 90 --save "bash $base/scripts/isolated.sh --save" \
-  -- bash "$base/scripts/job.sh" bash "$base/scripts/isolated.sh"
+  "$orc" worker --agent smoke --drain --push --timeout 90 \
+  -- bash "$base/scripts/job.sh"
 "$orc" show 1
 branch=$("$orc" --json show 1 | python3 -c 'import json,sys; x=json.load(sys.stdin)[0];assert x["status"]=="review" and x["memo"]=="passed" and "pushed" in x["detail"],x;print(x["branch"])')
 test "$(git -C "$base/origin.git" show "$branch:smoke.txt")" = checked

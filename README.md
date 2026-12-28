@@ -2,7 +2,9 @@
 
 A git-inspired utility to orchestrate agents.
 
-A session is an agent that works on a branch, on some machine. There are two kinds:
+Start with `orc chat` or open [Orcspace](contrib/orcspace), the optional terminal
+frontend. Ask questions, delegate in the same chat and come back to inspect the
+work. The CLI also supports unattended execution.
 
 - A **job** gets a task, works alone and ends with a report.
 - A **chat** is for you to talk in. It stays until you close it.
@@ -32,6 +34,7 @@ orc chat "How does the parser work?" # or talk to one
 | --- | --- |
 | `orc run PROMPT` | Give an agent a job |
 | `orc chat` | Talk to an agent |
+| `orc chat --from ID --agent NAME` | Hand off saved work to a new chat |
 | `orc stop ID` | Stop it |
 | `orc retry ID` | Run it again |
 
@@ -39,6 +42,10 @@ orc chat "How does the parser work?" # or talk to one
 | --- | --- |
 | `orc status`, or only `orc` | What needs you, what is running |
 | `orc log` | All jobs |
+| `orc status --brief` | Shared assignments in this project |
+| `orc title ID TEXT` | Publish a short title to project agents |
+| `orc workspace ID [TOOL]` | Open shell, files, search, edit, diff or path on the worker |
+| `orc usage` | Elapsed time and reported tokens by harness, model and worker |
 | `orc show ID` | One job: its report, messages and runs |
 | `orc diff ID` | What it changed |
 | `orc watch ID` | What the agent says and does, from the start, then live |
@@ -92,22 +99,24 @@ orc knows no agent and no machine by name. An agent is [a small file](scripts/ag
 how to run it. Claude Code, Codex and OpenCode have one. Put your own in `~/.config/orc/agents`.
 A machine is anything that runs `orc worker`.
 
-## Mail and chats
+## Orcspace
 
-[`contrib/orcmail`](contrib/orcmail) is an optional screen for all this: read reports, watch,
-reply, merge and chat with one key each.
+[Orcspace](contrib/orcspace) keeps a list of conversations beside the selected
+session. Press `n` for chat, `Ctrl-q` to leave it running and `d` to inspect
+the diff. Orc works independently of this frontend.
 
 ## How it works
 
-- One SQLite database holds jobs, messages and output. Nothing is lost when an agent exits.
+- SQLite holds jobs, messages and job output. Interactive history belongs to the harness.
 - An agent's report is the message of its commit, so it stays with the code.
 - The server keeps a git repository for each project. `run` pushes your commit to it and
   `diff` and `merge` fetch from it. GitHub is not involved.
 - A dropped connection does not stop a job.
 - Every run has its own worktree and an `orc/...` branch. A stopped or failed job
   keeps its files.
-- On the server, agents run as their own user without sudo or your keys. On your own
-  computer they run with your permissions. Give jobs only to agents you trust.
+- **Access change.** The default server worker now runs agents under the SSH
+  login account with that account's access. A worktree separates edits only.
+  Use trusted code and harnesses. See [upgrade notes](docs/operations.md).
 
 ## Test
 

@@ -11,7 +11,7 @@ orc init                     # once per project, in its folder
 ```
 
 `login` checks that `ssh ubuntu@192.0.2.1` works without a password, builds this version of
-orc there and creates the user `orc-agent` that agents run as. It needs Ubuntu or Debian
+orc there and checks the harnesses installed for the SSH login account. It needs Ubuntu or Debian
 and sudo without a password. When an agent on the server is not signed in, it prints the command
 that does it.
 
@@ -20,7 +20,7 @@ that does it.
 backups and weekly cleanup. Run it again at any time, and in every other clone. Two
 different repositories cannot share a name.
 
-* Upgrade: install the new orc on your computer, then repeat `orc login` with the same server.
+* Upgrade: finish active runs, install Orc, repeat `orc login` and rerun `orc init` per project to replace its worker unit. **This changes agent access.** New units run harnesses as the login user, including access to files, keys and any passwordless sudo available to that account. Sign into harnesses as that user. Old private copies, accounts, credentials and native histories are neither migrated nor deleted. Keep a separate restricted worker or host for untrusted tasks.
 * New server address: `orc login` with the new address moves all your projects to it.
 * `orc init --here` also installs a service on this computer, which runs the agents it has, up to three jobs at once. Jobs for it wait while the computer is off. Run it again after an upgrade.
 * `orc init --local` ignores the server and runs jobs here.
@@ -34,12 +34,7 @@ How a job runs on the server:
 
 * Each `run`, `retry` or opened chat makes systemd start a worker, which exits when nothing is left. At most two jobs run at once, and chats take no slot. A timer picks up queued jobs every minute, which covers reboots. A job that was running during a reboot ends as stopped or lost and needs `retry`.
 * It starts from the commit you are on, or `--base COMMIT`. `run` pushes that commit to the project's repository on the server.
-* The agent runs as `orc-agent` on a private copy of the repository, without access to the orc database, keys or tokens. Up to the last 60,000 bytes of its final message become the report, which is also the commit message. Orc takes over its changes as a patch and pushes them to the job's own `orc/*` branch there, never forced. If the push fails, the job says so and keeps the work.
-* The agent can't use orc there, so no `block` or `reply`.
-* A copy stays 72 hours after its last use, or `ORC_COPY_HOURS`. Set it with a systemd drop-in for the worker unit. The next job then removes the copy with the same checks as `maintenance.py clean`: its files must equal a commit on the job's branch, and it must hold no other commits, stashes, nested repositories or ignored files that are not caches. Otherwise it stays, whatever its age.
-
-On your own computer jobs run unattended too, but as you and with your agent's own settings.
-What an agent would ask is refused.
+* The worker runs the harness directly in a Git worktree as your account. Harness approval settings still apply. The unattended launcher uses the final response (up to 60,000 bytes) as a report. Orc commits the changes and pushes the job branch to the coordinator. A failed push leaves the work on its worker for recovery.
 
 ## Chats, and opening a job
 
@@ -58,6 +53,41 @@ orc close 42                # finish with it
 * Orc does not record what a chat shows. The agent keeps the conversation.
 * `attach` on a running job asks first, stops the unattended run, then opens its conversation with the same files and restrictions. An ended job opens directly. What you change is saved to its branch when you leave. If saving fails, orc says why and the files stay where they are.
 * `orc chat --json` only queues it and returns the ID.
+
+### Handoffs and workspace tools
+
+Use `orc stop ID` to end a live agent, then check `orc show ID` for a saved
+result. Run `orc chat --from ID --agent NAME --model MODEL "Next step"`.
+This creates a linked chat from the saved branch tip, or your current HEAD
+if it already includes the work. It carries the earlier assignment and report
+(up to 16 KB each). Add any decisions that existed only in the native chat.
+The old session is still accessible. Check for uncommitted edits on remote
+workers before handing off.
+
+`orc workspace ID` opens a shell. Add `files` for Yazi or the editor,
+`edit` for NOTES.md, `search` for ripgrep or git grep, `diff` for the difference
+from the base including tracked work in progress, or `path` for the worktree
+path on the worker. Untracked files are listed separately. The commands use
+the worker's tools and editor environment. They require the existing checkout.
+Changes you make there are ordinary Git changes. Edits made after the worker
+stops need to be committed before handoff or merge. Orc checks local
+worktrees for unsaved changes. Check remote worktrees on the worker, and
+push any later commits to the job branch before using them. For another worker, set
+`ORC_ATTACH=desk=SSH_ALIAS` on this computer. The worker needs Orc installed
+and a route to the same project. No host is chosen from agent output.
+
+### Usage
+
+`orc usage` groups project runs by harness, requested model and worker.
+Each graph is relative to its largest group. Elapsed time includes idle
+time and can overlap across workers. Reopening a chat adds time to the same
+run. Historical intervals before an upgrade may be missing. `--json` gives
+the counts and seconds directly. Tokens are the reported input and output
+counts, without estimates or pricing. They may have different cache semantics
+across harnesses. Native terminals without telemetry appear as unreported.
+A custom harness can write two nonnegative decimal integers (input and output
+tokens, separated by a space) to `$ORC_USAGE_FILE` before exit. On resume, use
+cumulative totals for the run. A report replaces the previous totals.
 
 ## Workers of your own
 
@@ -92,6 +122,7 @@ Keep `ORC_HOME`, by default `~/.local/state/orc`, on local Linux storage and out
 Orc gives a job `ORC_BIN`, `ORC_ID`, `ORC_RUN`, `ORC_PROJECT` and `ORC_PROMPT`. Keep `ORC_MAIL` private, it is the job's own access.
 
 ```sh
+"$ORC_BIN" status
 "$ORC_BIN" show
 "$ORC_BIN" reply "I reproduced the issue"
 "$ORC_BIN" log
@@ -100,6 +131,13 @@ Orc gives a job `ORC_BIN`, `ORC_ID`, `ORC_RUN`, `ORC_PROJECT` and `ORC_PROMPT`. 
 "$ORC_BIN" memo "Conclusion, evidence, next step and open question"
 "$ORC_BIN" block "May I change the public interface?"
 ```
+
+Inside an agent, `orc status` gives the same read-only list as
+`orc status --brief` for a person. It includes up to 100 active and review
+assignments in this project. Public jobs show up to 80 characters of the first
+line. Chats stay off this list unless you deliberately publish a label with
+`orc title ID "Title"`. Clear it with `orc title ID ""`. Publishing a title
+does not share the chat transcript. Private jobs cannot use the list.
 
 `orc run --private` hides a job from the others, and them from it. Only humans can hand out jobs or read across projects. A job has one current report. Earlier questions and answers stay in its messages. A retry starts without a report. Without one, `show` has the result of the run.
 
@@ -225,10 +263,8 @@ on memory, CPU, tasks, temporary storage and individual files. Total checkout
 size remains subject to available disk.
 
 Uploaded logs mask Orc run and mailbox credentials. Protect local raw output and
-other credentials printed by applications. The server masks sibling job directories
-during copy, execution, patch generation and cleanup. Only the provider phase
-requests write access to the shared account home. Provider configuration and
-credentials can still persist across runs on that account.
+other credentials printed by applications. Agents under the same login can
+read sibling worktrees. A private mailbox filters CLI output only.
 
 ## Storage
 

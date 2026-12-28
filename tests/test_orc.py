@@ -797,6 +797,131 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         for line in result.splitlines():
             self.assertIn("error", json.loads(line))
 
+    def test_active_assignments(self):
+        self.orc("run", "Fix retry\nSensitive details")
+        self.orc("run", "private task", "--private")
+        self.orc("chat", "private discussion")
+        self.orc("chat", "long transcript")
+        self.orc("title", 4, "API contract")
+        self.orc("title", 2, "never publish", ok=False)
+        self.orc("init", "--project", "another")
+        self.orc("run", "unrelated")
+        self.orc("init", "--project", "demo")
+        job = self.claim_job()
+        self.env.update(ORC_MAIL=job["mail"], ORC_PROJECT="demo")
+        active = self.orc("status")
+        self.assertEqual({j["title"] for j in active}, {"Fix retry", "API contract"})
+        self.assertEqual(set(active[0]), {"id", "title", "status", "agent", "worker"})
+        self.assertEqual(active, self.orc("status", "--brief"))
+        self.orc("usage", ok=False)
+        self.orc("title", 1, "bad", ok=False)
+        self.orc("show", 4, ok=False)
+        del self.env["ORC_MAIL"]
+        self.assertIn("error", self.rpc("active", token=job["mail"], project="another"))
+        self.rpc("finish", **self.as_worker(job, "node"), status="completed", detail="")
+        self.env["ORC_MAIL"] = job["mail"]
+        self.orc("status", ok=False)
+
+    def test_chat_assignment_visibility_and_reopen_time(self):
+        self.orc("run", "unrelated task", "--private")
+        hidden = self.claim_job()
+        self.assertIn("error", self.rpc("active", token=hidden["mail"]))
+        self.orc("chat", "secret message")
+        options = dict(worker="laptop", agent="dummy", tags="", slots="1", interactive="0", chats="1")
+        original = self.rpc("claim", **options)[0]
+        self.assertEqual(self.rpc("active", token=original["mail"]), [])
+        self.orc("title", 2, "Open task")
+        self.assertEqual(self.rpc("active", token=original["mail"])[0]["title"], "Open task")
+        self.orc("title", 2, "")
+        self.assertEqual(self.rpc("active", token=original["mail"]), [])
+        self.db("UPDATE runs SET started=started-110 WHERE task=2")
+        self.rpc("finish", **self.as_worker(original), status="completed", detail="")
+        self.rpc("open", id="2")
+        self.rpc("claim", **options)
+        chat = next(x for x in self.orc("usage") if x["worker"] == "laptop")
+        self.assertEqual((chat["runs"], chat["active"]), ("1", "1"))
+        self.assertGreaterEqual(int(chat["seconds"]), 110)
+
+    def test_harness_usage_events(self):
+        for n, events in enumerate([
+            [dict(type="result", usage=dict(input_tokens=5, output_tokens=7))],
+            [dict(type="step_finish", part=dict(tokens=dict(input=5, output=7)))],
+            [dict(type="turn.completed", usage=dict(input_tokens=5, output_tokens=7))],
+        ]):
+            self.orc("run", "count", "--model", f"test-{n}")
+            stream = [*events, dict(type="result", usage=None),
+                      dict(type="result", usage=dict(input_tokens=-10, output_tokens=2))]
+            self.logger("print(" + repr("\n".join(map(json.dumps, stream))) + ")")
+        totals = self.orc("usage")
+        self.assertEqual(len(totals), 3)
+        for row in totals:
+            self.assertEqual((row["input_tokens"], row["output_tokens"]), ("5", "7"))
+
+    def test_usage_meter(self):
+        self.assertEqual(self.orc("usage"), [])
+        self.orc("run", "count", "--model", "test")
+        self.logger("""print('{"type":"turn.completed","usage":{"input_tokens":230,"output_tokens":31}}')""")
+        row, = self.orc("usage")
+        self.assertEqual((row["input_tokens"], row["output_tokens"], row["model"]), ("230", "31", "test"))
+        self.orc("chat", "no telemetry")
+        chat = self.rpc("claim", worker="laptop", agent="default", tags="", slots="1", interactive="0", chats="1")[0]
+        self.rpc("finish", **self.as_worker(chat), status="completed", detail="")
+        self.assertEqual(sum(int(x["runs"]) for x in self.orc("usage")), 2)
+        self.assertIn("unreported", self.run_cmd(Orc, "usage"))
+        self.assertEqual(sum(int(x["metered"]) for x in self.orc("usage")), 1)
+
+    def test_parallel_assignment_visibility(self):
+        for i in range(3):
+            self.orc("run", f"Task {i}", "--model", "test")
+        self.orc("chat", "Private discussion")
+        self.worker("""
+import json, os, subprocess
+from pathlib import Path
+agent = os.environ['ORC_BIN']
+tasks = json.loads(subprocess.check_output([agent, '--json', 'status']))
+assert sorted(t['title'] for t in tasks) == ['Task 0', 'Task 1', 'Task 2'], tasks
+Path('result-' + os.environ['ORC_ID']).write_text(os.environ['ORC_PROMPT'])
+Path(os.environ['ORC_USAGE_FILE']).write_text('10 4')
+""", "--concurrency", "3")
+        self.assertEqual(list(self.repo.glob("result-*")), [])
+        for i in range(1, 4):
+            self.assertEqual(self.show(i)["status"], "review", self.show(i)["detail"])
+        usage, = self.orc("usage")
+        self.assertEqual((usage["runs"], usage["input_tokens"], usage["output_tokens"]), ("3", "30", "12"))
+        for i in range(1, 4):
+            tree = Path(self.orc("workspace", i, "path")[0]["path"])
+            self.assertEqual(list(tree.glob("result-*")), [tree / f"result-{i}"])
+            self.run_cmd(Orc, "merge", str(i))
+            self.assertEqual((self.repo / f"result-{i}").read_text(), f"Task {i-1}")
+        self.assertEqual(self.orc("status", "--brief"), [])
+        self.assertEqual(self.show(4)["status"], "queued")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_workspace_and_handoff(self):
+        self.orc("run", "change a file")
+        self.orc("workspace", 1, "path", ok=False)
+        self.worker("open('feature','w').write('ready')")
+        first = self.show()
+        tree = Path(self.orc("workspace", 1, "path")[0]["path"])
+        self.assertEqual((tree/"feature").read_text(), "ready")
+        self.assertIn("+ready", self.run_cmd(Orc, "workspace", "1", "diff"))
+        self.orc("workspace", 1, "../bad", ok=False)
+        (tree/"unfinished").write_text("not committed")
+        self.orc("chat", "--from", 1, "missing work", ok=False)
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.assertEqual(self.show()["status"], "review")
+        self.assertFalse((self.repo/"feature").exists())
+        self.assertIn("unfinished", self.run_cmd(Orc, "workspace", "1", "diff"))
+        (tree/"unfinished").unlink()
+        self.orc("chat", "--from", 1, "--base", "HEAD", "ambiguous", ok=False)
+        self.orc("chat", "--from", 1, "--agent", "codex", "--model", "next", "Review it")
+        next_chat = self.show(2)
+        self.assertEqual((next_chat["parent"], next_chat["agent"], next_chat["model"]), ("1", "codex", "next"))
+        self.assertEqual(next_chat["base"], self.git("rev-parse", first["branch"]))
+        self.assertIn("change a file", next_chat["prompt"])
+        self.assertEqual(self.show()["status"], "review")
+        self.orc("chat", "--from", 2, "not ready", ok=False)
+
     def test_private(self):
         self.orc("run", "shared")
         self.orc("run", "hidden", "--private")
@@ -1628,14 +1753,14 @@ open('result','w').write('ok')
             {"type": "text", "part": {"text": "good\0answer"}},
             {"type": "text", "part": {"text": {"unexpected": "object"}}},
         ]
-        self.run_cmd(PY, script, self.home, "cat", stdin="".join(json.dumps(e)+"\n" for e in events))
+        self.run_cmd(PY, script, self.home, PY, "-c", "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())", stdin="".join(json.dumps(e)+"\n" for e in events))
         self.assertEqual((self.home / "memo").read_bytes(), b"goodanswer")
         self.assertEqual((self.home / "session").read_text(), "a"*32)
 
     def test_agent_log_raw_tail_is_bounded_utf8(self):
         script = Path(__file__).resolve().parents[1] / "scripts/agent-log.py"
         text = "first\n" + ("\u2603\n" * 18000) + "end"
-        subprocess.run([PY, script, self.home, "cat"], input=text.encode(), env=self.env,
+        subprocess.run([PY, script, self.home, PY, "-c", "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())"], input=text.encode(), env=self.env,
                        cwd=self.repo, stdout=subprocess.DEVNULL, check=True, timeout=15)
         self.assertEqual((self.home / "memo").read_text(encoding="utf8"), text.encode()[-60000:].decode("utf8", "ignore"))
 

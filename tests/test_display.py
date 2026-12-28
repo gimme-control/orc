@@ -132,7 +132,7 @@ class DisplayTest(unittest.TestCase):
         everything = self.run_orc("help", "--all")
         names = set(re.findall(r"^  ([a-z]+) ", everything, re.M))
         self.assertEqual(names, set("login init run chat stop retry status log show diff watch attach reply merge "
-                                    "close workers doctor version worker serve memo block".split()))
+                                    "close workers doctor version worker serve memo block workspace usage title".split()))
         for name in names:
             self.assertIn("orc " + name, self.run_orc("help", name))
         for old in ("assign", "list", "logs", "output", "resolve", "send", "resume", "inbox", "thread", "runs",

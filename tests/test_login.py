@@ -109,7 +109,9 @@ exec env -i HOME="{self.server}" USER=me LC_ALL=C TERM=xterm ORC_AGENTS="$(cat "
         """Run the worker unit that init wrote, as systemd would, with CODE as the job script."""
         unit = (self.server/f"etc/orc-worker-{name}@.service").read_text()
         line = shlex.split(next(l for l in unit.splitlines() if l.startswith("ExecStart=")).split("=", 1)[1])
-        line = line[:line.index("--save")]  # that goes with the real job script
+        self.assertNotIn("isolated.sh", unit)
+        self.assertNotIn("--save", line)
+        line = line[:line.index("--")]
         env = dict(HOME=str(self.server), USER="me", PATH=f"{self.server}/fake:{self.server}/.local/bin:{self.basics}")
         for l in unit.splitlines():
             if l.startswith("Environment=ORC_"):
@@ -166,7 +168,7 @@ esac''')
         self.fake(self.server, "sudo", 'while [[ $1 == -* ]]; do [[ $1 != -u ]] || shift; shift; done\n'
                                        '[[ $1 != test ]] || exit 1\ncase $1 in useradd|install) ;; *) exec "$@" ;; esac')
         text = self.orc("login", SERVER)
-        self.assertIn(f"ssh -t {SERVER} sudo -iu orc-agent claude auth login", text)
+        self.assertIn(f"ssh -t {SERVER} claude auth login", text)
         self.assertNotIn("codex login", text)  # it is not installed there
 
     # Init
@@ -297,6 +299,8 @@ esac''')
         job = self.rows("show", 1)[0]
         self.assertEqual((job["status"], job["memo"]), ("review", "copied it"), job)
         self.assertIn("+two", self.orc("diff", 1))
+        folder = self.rows("workspace", 1, "path")[0]["path"]
+        self.assertEqual((Path(folder)/"copy").read_text(), "two\n")
         self.assertIn("Merged job 1", self.orc("merge", 1))
         self.assertEqual((self.repo/"copy").read_text(), "two\n")
         self.assertEqual(self.rows("show", 1)[0]["status"], "completed")

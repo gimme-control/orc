@@ -163,6 +163,7 @@ int diff(const Client &, const Row &task, bool stat);
 string merge(const Client &, const Row &task, const string &title);
 string unmerged(const Row &task);
 Row follow_up(const Client &, const Row &task, const string &text);
+int workspace_tool(const Client &, const Row &, const string &tool, bool machine);
 int attach(const Client &, Row task, bool yes);
 int join(const Client &, const Row &task, bool watch);
 } // namespace orc

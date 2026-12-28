@@ -12,8 +12,11 @@ if [[ -s $out/session ]]; then session=$(<"$out/session"); fi
 if [[ ${ORC_CHAT:-0} != 1 ]]; then prompt+="
 
 ---
-You are running unattended in your own Git checkout. Nobody can answer questions or
-approve actions. If something is refused, do not work around it, say so. Orc
+You are running unattended in your own Git checkout. Read AGENTS.md and relevant
+repository docs. For concurrent work, check orc status for shared assignments if
+available. If a shared interface or decision needs clarification, flag it in your
+report. Document lasting project decisions when relevant. Nobody is watching for
+approval requests. If something is refused, do not work around it, say so. Orc
 commits your file changes when you exit, so do not commit or push. Your final message is
 your report, and goes into that commit: plain text, what you did, the evidence, and any
 open question."; fi

@@ -217,6 +217,17 @@ int open_chat(Call &k) {
   return k.st.tty ? attach(k.c, job(k), false) : 0;
 }
 
+// Workspace tools can edit files after the worker has saved its last commit.
+void check_saved(const Row &task) {
+  if (task.at("session").empty() || task.at("run_status") == "running")
+    return;
+  const auto tree = home / "runs" / project_name(task.at("session")) / "work";
+  if (fs::exists(tree / ".git")) {
+    require(git(tree, {"symbolic-ref", "HEAD"}) == "refs/heads/" + task.at("branch"), "worktree branch changed");
+    require(git(tree, {"status", "--porcelain"}).empty(), "commit worktree changes before merging or switching agents");
+  }
+}
+
 // run and chat
 int submit(Call &k) {
   auto [o, p] = std::tie(k.o, k.p);
@@ -228,14 +239,33 @@ int submit(Call &k) {
   p["tags"] = o.get("--requires");
   p["parent"] = o.get("--parent");
   p["private"] = o.flag("--private") ? "1" : "0";
-  const auto base = o.get("--base", "HEAD");
+  const auto from = chat ? o.get("--from") : "";
+  const auto base = from.empty() ? o.get("--base", "HEAD") : "";
   p["prompt"] = chat && o.args.empty() && o.cmd.empty() ? "" : text(o);
-  const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
-  require(!found.code, "invalid base: " + base);
-  p["base"] = found.out.substr(0, found.out.find('\n'));
+  end(o);
+  if (!from.empty()) {
+    require(p["parent"].empty(), "--from chooses the parent");
+    const auto source = k.c.ask("show", {{"id", from}}).at(0);
+    require(source.at("run_status") != "running" && source.at("status") != "queued" &&
+                source.at("status") != "lost" && !source.at("branch").empty(),
+            "finish or stop the session before switching agents");
+    require(source.at("detail").find("NOT committed") == string::npos &&
+                source.at("detail").find("push failed") == string::npos, "save the worktree before switching agents");
+    require((hosted(k.c) && source.at("host") == ".") || has_ref("refs/heads/" + source.at("branch")),
+            "source branch unavailable here, fetch the branch before switching agents");
+    check_saved(source);
+    const auto message = p["prompt"].empty() ? "Review the existing work and wait for instructions." : p["prompt"];
+    const auto next = follow_up(k.c, source, message);
+    p["parent"] = from;
+    p["prompt"] = next.at("prompt");
+    p["base"] = next.at("base");
+  } else {
+    const auto found = exec({"git", "rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}"});
+    require(!found.code, "invalid base: " + base);
+    p["base"] = found.out.substr(0, found.out.find('\n'));
+  }
   if (!k.machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
     k.view.note = "Your changes that are not committed are not part of this job.";
-  end(o);
   if (hosted(k.c))
     send_commit(k.c.project, p["base"]);
   if (chat && !k.machine)
@@ -302,6 +332,7 @@ int review(Call &k) {
   const auto task = job(k);
   if (k.op == "diff")
     return diff(k.c, task, stat);
+  check_saved(task);
   std::cout << merge(k.c, task, title_of(task.at("prompt"), true)) << '\n';
   return 0;
 }
@@ -361,13 +392,38 @@ int log(Call &k) {
   return answer(k, "list", rows);
 }
 
+int usage(Call &k) {
+  end(k.o);
+  return answer(k, "usage", k.c.ask("usage"));
+}
+
+int title(Call &k) {
+  take_id(k);
+  const auto label = text(k.o);
+  require(label.find_first_of("\r\n") == string::npos, "expected a one-line title");
+  k.p["title"] = clean(label, false);
+  end(k.o);
+  return answer(k, "title", k.c.ask("title", k.p));
+}
+
+int workspace(Call &k) {
+  take_id(k);
+  const auto tool = k.o.args.empty() ? "shell" : k.o.pop();
+  end(k.o);
+  require(!k.machine || tool == "path", "--json requires workspace ID path");
+  return workspace_tool(k.c, job(k), tool, k.machine);
+}
+
 int workers(Call &k) {
   end(k.o);
   return answer(k, "workers", k.c.workers());
 }
 // status and doctor. orc on its own is the status followed by common commands.
 int status(Call &k) {
+  const bool brief = k.op == "status" && k.o.flag("--brief");
   end(k.o);
+  if (brief || k.agent)
+    return answer(k, "active", k.c.ask("active"));
   const string op = k.op == "doctor" ? "doctor" : "status";
   auto rows = k.c.ask(op);
   auto &info = rows.at(0);
@@ -447,6 +503,7 @@ int work(Call &k) {
 }
 
 const std::map<string, int (*)(Call &)> actions{
+    {"usage", usage}, {"title", title}, {"workspace", workspace},
     {"home", status}, {"status", status}, {"doctor", status}, {"workers", workers}, {"log", log},
     {"show", show}, {"watch", watch}, {"run", submit}, {"chat", submit}, {"reply", reply},
     {"stop", tell}, {"retry", tell}, {"block", tell}, {"memo", tell}, {"close", close},
@@ -510,7 +567,8 @@ int run(Args input) {
     return login(host);
   }
   Client c{o.get("--connect", env("ORC_CONNECT")), o.get("--project", env("ORC_PROJECT")), env("ORC_MAIL"), {}};
-  require(!agent || op == "memo" || op == "reply" || op == "block" || op == "show" || op == "log", "agent access denied");
+  require(!agent || op == "memo" || op == "reply" || op == "block" || op == "show" || op == "log" || op == "status",
+          "agent access denied");
   if (op == "serve")
     return serve_requests(o, c.project);
   Call k{op, o, st, machine, c, agent};

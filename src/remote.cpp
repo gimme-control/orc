@@ -17,6 +17,60 @@ bool agreed(const string &id) {
 }
 } // namespace
 
+// The tool runs beside the checkout, never with a worker-supplied path or shell command.
+int workspace_tool(const Client &c, const Row &t, const string &tool, bool machine) {
+  const auto id = to_string(number(t.at("id")));
+  require(!t.at("session").empty(), "no worktree yet");
+  const auto label = project_name(t.at("session"));
+  require(label.starts_with("orc-" + id + "-") && t.at("branch") == "orc/" + label && is_commit(t.at("base")),
+          "invalid worktree identity");
+  require(tool == "path" || tool == "files" || tool == "search" || tool == "shell" || tool == "edit" || tool == "diff",
+          "choose path, files, search, shell, edit or diff");
+  const auto alias = env("ORC_ATTACH"), prefix = t.at("worker") + "=";
+  string host;
+  if (t.at("host") == "." && alias != "local")
+    host = c.host;
+  else if (alias != "local" && (alias.starts_with(prefix) || !t.at("host").empty())) {
+    require(alias.starts_with(prefix), "set a trusted ORC_ATTACH=WORKER=ALIAS");
+    host = name(alias.substr(prefix.size()));
+    require(t.at("host").empty() || host == t.at("host"), "worker alias mismatch");
+  }
+  if (!host.empty()) {
+    Args command{"ssh", tool == "path" ? "-T" : "-tt", "-oServerAliveInterval=15", "--", name(host),
+                 "env", "ORC_ATTACH=local", ".local/bin/orc", "workspace", id, tool, "--project", project_name(c.project)};
+    if (machine)
+      command.push_back("--json");
+    return terminal(command);
+  }
+  const auto tree = home / "runs" / label / "work";
+  require(!fs::is_symlink(tree) && fs::is_regular_file(tree / ".git"),
+          "worktree unavailable on this machine, check orc show " + id + " or set ORC_ATTACH");
+  require(git(tree, {"symbolic-ref", "HEAD"}) == "refs/heads/" + t.at("branch"), "worktree branch changed");
+  if (tool == "path") {
+    std::cout << (machine ? json(Rows{{{"path", tree.string()}, {"worker", t.at("worker")}}}) : tree.string()) << '\n';
+    return 0;
+  }
+  fs::current_path(tree);
+  if (tool == "diff") {
+    // Don't stage untracked files merely to make them visible during review.
+    const auto extra = git(tree, {"ls-files", "--others", "--exclude-standard"});
+    if (!extra.empty())
+      std::cout << "Untracked (contents excluded from diff)\n" << extra << std::endl;
+    return terminal({"git", "diff", "--no-ext-diff", t.at("base"), "--"});
+  }
+  if (tool == "shell")
+    return terminal({env("SHELL", "/bin/sh")});
+  if (tool == "edit")
+    return terminal({"sh", "-c", R"SH(set -f; exec ${VISUAL:-${EDITOR:-vi}} NOTES.md)SH"});
+  if (tool == "files")
+    return terminal({"sh", "-c", R"SH(set -f; if command -v yazi >/dev/null; then exec yazi; fi
+exec ${VISUAL:-${EDITOR:-vi}} .)SH"});
+  return terminal({"sh", "-c", R"SH(printf 'Search code > '
+IFS= read -r term && test -n "$term" || exit 0
+if command -v rg >/dev/null; then rg -n -- "$term"; else git grep -n -e "$term"; fi
+printf 'Press Enter to return '; read -r _)SH"});
+}
+
 int join(const Client &c, const Row &t, bool watch) {
   const auto id = to_string(number(t.at("id"))), label = name(t.at("session"));
   auto host = t.at("host");

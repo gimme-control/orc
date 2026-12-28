@@ -143,6 +143,9 @@ void migrate(DB &db) {
     db.script("INSERT INTO workers SELECT * FROM old_workers; DROP TABLE old_workers");
   }
   db.script(R"SQL(
+    CREATE TABLE IF NOT EXISTS titles(task INTEGER PRIMARY KEY REFERENCES tasks(id), title TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS meters(run INTEGER PRIMARY KEY REFERENCES runs(id),
+      input_tokens INTEGER, output_tokens INTEGER, prior_seconds INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS task_history ON tasks(project,id);
     CREATE INDEX IF NOT EXISTS queued_tasks ON tasks(project,id) WHERE status='queued';
     CREATE INDEX IF NOT EXISTS inbox_order ON tasks(project,(status='blocked') DESC,
@@ -161,6 +164,7 @@ DB &database() {
     // Only skip the writer lock for an already current installation. All
     // migration decisions are made after BEGIN IMMEDIATE in migrate().
     if (d->query("SELECT 1 FROM pragma_user_version WHERE user_version=3 AND "
+                 "(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('titles','meters'))=2 AND "
                  "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
                  "('task_history','queued_tasks','inbox_order','recent_failures'))=4 AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='parent') AND "
@@ -208,7 +212,8 @@ void model(const string &s) {
 const string now = "CAST(strftime('%s','now') AS INTEGER)";
 const string view =
     R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,t.parent,
- r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status
+ r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status,
+ (SELECT title FROM titles WHERE task=t.id) AS title
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
 const string silent = "No contact with the worker. The job may still be running there and "
                       "reports back by itself. A retry replaces it.";
@@ -347,6 +352,9 @@ Rows claim(DB &db, Row &p, bool idle) {
   if (!j["current"].empty()) {
     // The same run goes on, with its files, its branch and its conversation.
     j["run"] = p["run"] = j["current"];
+    // Reattaching reuses the run id and resets started. Keep the earlier intervals.
+    q("INSERT INTO meters(run,prior_seconds) SELECT id,max(0,coalesce(finished,started)-started) FROM runs WHERE id=:run "
+      "ON CONFLICT(run) DO UPDATE SET prior_seconds=prior_seconds+excluded.prior_seconds");
     const auto run = q("UPDATE runs SET status='running',interactive=:interactive,host=:host,mail=:mail,token=:token,"
                        "detail='',finished=NULL,started=" + now + ","
                        "expires=" + now + "+60 WHERE id=:run RETURNING session,branch").front();
@@ -401,6 +409,12 @@ Rows supervise(DB &db, Row &p, const string &op, const string &run_status) {
   if (op == "beat") {
     q("UPDATE runs SET expires=" + now + "+60 WHERE id=:run");
     return q(p["report"] == "1" ? "SELECT status,memo FROM tasks WHERE id=:id" : "SELECT status FROM tasks WHERE id=:id");
+  }
+  if (!p["input_tokens"].empty() && !p["output_tokens"].empty()) {
+    number(p.at("input_tokens"), 0);
+    number(p.at("output_tokens"), 0);
+    q("INSERT INTO meters(run,input_tokens,output_tokens) VALUES(:run,:input_tokens,:output_tokens) "
+      "ON CONFLICT(run) DO UPDATE SET input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens");
   }
   auto s = p.at("status");
   require(s == "failed" || s == "completed" || s == "review" || s == "blocked" || s == "stopped",
@@ -458,6 +472,7 @@ Rows assign(DB &db, Row &p, const string &project) {
     name(p["request_id"]);
     auto old = q(R"SQL(SELECT t.id,t.status,
       t.policy=:policy AND t.prompt=:prompt AND :agent IN ('default',t.agent) AND t.tags=:tags AND t.private=:private AND t.model=:model
+        AND coalesce(t.parent,0)=CAST(:parent AS INTEGER)
         AND r.original_base=:base AS same
       FROM requests r JOIN tasks t ON t.id=r.task
       WHERE r.project=:project AND r.request_id=:request_id)SQL");
@@ -487,7 +502,7 @@ string authorize(DB &db, Row &p, const string &worker, bool mail) {
   else if (!worker.empty())
     require((op == "claim" || supervision) && p["worker"] == worker, "worker access denied");
   if (mail)
-    require(op == "memo" || op == "reply" || op == "block" || op == "list" || op == "show", "mailbox access denied");
+    require(op == "memo" || op == "reply" || op == "block" || op == "list" || op == "show" || op == "active", "mailbox access denied");
   else if (p.contains("token"))
     require(supervision, "run access denied");
   else
@@ -495,14 +510,14 @@ string authorize(DB &db, Row &p, const string &worker, bool mail) {
   if (!mail && !supervision)
     return {};
   const string live = "r.status='running' AND r.expires>" + now;
-  const auto match = db.query("SELECT t.id,r.id AS run,r.worker,r.status AS run_status,t.private FROM runs r JOIN tasks t ON "
+  const auto match = db.query("SELECT t.id,r.id AS run,r.worker,r.status AS run_status,t.private,t.policy FROM runs r JOIN tasks t ON "
                               "t.current=r.id WHERE t.project=:project AND r." + string(mail ? "mail" : "token") + "=:token AND (" +
                               (op == "finish" ? "1" : op == "beat" ? "r.status='lost' OR " + live : live) + ")", p);
   require(!match.empty() && (mail || p["worker"] == match[0].at("worker")), superseded);
   const auto &run = match[0];
   if (mail) {
     const bool shared = run.at("private") == "0", other = !p["id"].empty() && p["id"] != run.at("id");
-    require(shared || (op != "list" && !other), "access denied");
+    require(shared || (op != "list" && (op != "active" || run.at("policy") == "chat") && !other), "access denied");
     require(!other || op == "show" || op == "reply", "access denied");
   }
   if (p["id"].empty() || supervision)
@@ -542,6 +557,9 @@ Rows history(DB &db, Row &p, bool mail) {
   auto rows = db.query(view + "WHERE t.project=:project" + (mail ? " AND t.private=0" : "") +
                        (p["cursor"].empty() ? "" : " AND t.id<:cursor") + " ORDER BY t.id DESC" + part, p);
   trim(rows, 12);
+  for (auto &row : rows)
+    if (row.at("title").empty())
+      row.erase("title");
   return rows;
 }
 
@@ -732,6 +750,21 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
     return claim(db, p, read_only);
   if (op == "beat" || op == "finish")
     return supervise(db, p, op, run_status);
+  // A chat can publish a title without giving other agents access to its conversation.
+  if (op == "active")
+    return db.query(R"SQL(SELECT t.id,t.status,t.agent,r.worker,
+      coalesce(a.title,substr(t.prompt,1,min(80,instr(t.prompt||char(10),char(10))-1))) AS title
+      FROM tasks t LEFT JOIN runs r ON r.id=t.current LEFT JOIN titles a ON a.task=t.id
+      WHERE t.project=:project AND (t.private=0 OR a.task IS NOT NULL)
+        AND t.status IN ('running','blocked','queued','stopping','review')
+      ORDER BY (t.status='blocked') DESC,t.id DESC LIMIT 100)SQL", p);
+  if (op == "usage")
+    return db.query(R"SQL(SELECT t.agent,t.model,r.worker,count(*) AS runs,
+      sum(r.status='running') AS active,count(m.input_tokens) AS metered,
+      sum(m.input_tokens) AS input_tokens,sum(m.output_tokens) AS output_tokens,
+      sum(coalesce(m.prior_seconds,0)+max(0,coalesce(r.finished,CAST(strftime('%s','now') AS INTEGER))-r.started)) AS seconds
+      FROM tasks t JOIN runs r ON r.task=t.id LEFT JOIN meters m ON m.run=r.id
+      WHERE t.project=:project GROUP BY t.agent,t.model,r.worker ORDER BY seconds DESC,t.agent,t.model,r.worker)SQL", p);
   if (op == "workers")
     return machines(db, p);
   if (op == "status" || op == "doctor")
@@ -746,7 +779,21 @@ Rows handle(DB &db, Row &p, const string &worker, bool read_only) {
                         (mail ? " AND (t.private=0 OR t.current=:run)" : ""), p);
   require(!found.empty(), "assignment not found");
   Row &task = found.front();
+  if (op == "title") {
+    const auto &title = p.at("title");
+    require(title.size() <= 256 && title.find_first_of("\r\n") == string::npos, "expected a short, one-line title");
+    if (title.empty())
+      db.query("DELETE FROM titles WHERE task=:id", p);
+    else {
+      require(!db.query("SELECT 1 FROM tasks WHERE id=:id AND (private=0 OR policy='chat')", p).empty(),
+              "cannot publish a private job");
+      db.query("INSERT INTO titles VALUES(:id,:title) ON CONFLICT(task) DO UPDATE SET title=:title", p);
+    }
+    return {{{"id", p.at("id")}, {"title", title}}};
+  }
   if (op == "show") {
+    if (task.at("title").empty())
+      task.erase("title");
     details(db, p, task, mail);
     return found;
   }
@@ -839,7 +886,7 @@ Rows dispatch(Row req, const string &restricted_worker) {
   auto &db = database();
   const auto &op = req.at("op");
   bool read = op == "claim" || op == "status" || op == "doctor" || op == "list" || op == "inbox" ||
-              op == "show" || op == "logs" || op == "workers";
+              op == "show" || op == "logs" || op == "workers" || op == "active" || op == "usage";
   bool committed = false;
   db.script(read ? "BEGIN" : "BEGIN IMMEDIATE");
   try {

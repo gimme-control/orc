@@ -8,7 +8,7 @@
 # job works alone and gets the prompt on stdin. chat is for a person, in a terminal.
 session=${session:-$(</proc/sys/kernel/random/uuid)}
 mode=auto strict=()
-# On a server file edits are accepted, and what would ask is refused.
+# The optional isolated launcher accepts file edits and refuses prompts.
 if (( isolated )); then mode=acceptEdits strict=(--strict-mcp-config); fi
 job=(claude -p --permission-mode "$mode" --permission-prompts none --strict-mcp-config
   --session-id "$session" --output-format stream-json --verbose "${model[@]}")

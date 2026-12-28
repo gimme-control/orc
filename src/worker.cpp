@@ -258,6 +258,7 @@ struct Attempt {
                      {"ORC_RESUME", again() ? "1" : "0"},
                      {"ORC_MODEL", job["model"]},
                      {"ORC_BRANCH", job["branch"]},
+                     {"ORC_USAGE_FILE", (dir / "tokens").string()},
                      {"ORC_PROJECT", lease.project},
                      {"ORC_MAIL", job["mail"]},
                      {"ORC_CONNECT", cfg.mailbox},
@@ -595,7 +596,13 @@ struct Attempt {
           upload();
           reported = true;
         }
-        lease.ask("finish", {{"status", outcome}, {"detail", detail}});
+        Row result{{"status", outcome}, {"detail", detail}};
+        int input, output;
+        if (std::ifstream tokens(dir / "tokens"); tokens >> input >> output && input >= 0 && output >= 0) {
+          result["input_tokens"] = to_string(input);
+          result["output_tokens"] = to_string(output);
+        }
+        lease.ask("finish", result);
         fs::remove(kept());
         return;
       } catch (const Offline &e) {

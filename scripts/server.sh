@@ -32,19 +32,14 @@ if [[ -n $source ]]; then
   mv "$HOME/.local/bin/orc.new" "$HOME/.local/bin/orc"
 fi
 
-# Agents run as their own user. It has no sudo and cannot open this user's home.
-agents=/var/lib/orc-agent
-id orc-agent >/dev/null 2>&1 ||
-  sudo -n useradd --system --create-home --home-dir "$agents" --shell /bin/bash orc-agent
-sudo -n install -d -m 700 -o orc-agent -g orc-agent "$agents" "$agents/jobs"
-chmod o-rwx "$HOME"
+# The worker uses the login account and that account's installed harnesses.
 mkdir -p "$HOME/.local/state/orc/capacity"
-
-found=$(PATH=/usr/local/bin:/usr/bin:/bin installed_agents)
+export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
+found=$(installed_agents)
 for agent in ${found//,/ }; do
-  prompt='' session='' model=() isolated=1 credentials='' login=''
+  prompt='' session='' model=() isolated=0 credentials='' login=''
   source "$(agent_file "$agent")"
-  [[ -z $credentials ]] || sudo -n test -s "$agents/$credentials" ||
-    echo "Sign in $agent on the server once:  ssh -t @SERVER@ sudo -iu orc-agent $login"
+  [[ -z $credentials || -s $HOME/$credentials ]] ||
+    echo "Sign in $agent on the server once:  ssh -t @SERVER@ $login"
 done
-[[ -n $found ]] || echo "Install an agent on the server for all users, for example in /usr/local/bin. Orc knows: $(cd "$scripts/agents" && echo *)"
+[[ -n $found ]] || echo "Install an agent on the server for your account. Orc knows: $(cd "$scripts/agents" && echo *)"

@@ -11,6 +11,7 @@ cmake --build "$b" -j"${JOBS:-2}"
 export ORC_TEST_SSHD=${ORC_TEST_SSHD:-/usr/sbin/sshd}
 [[ -x $ORC_TEST_SSHD ]] || { echo "Missing sshd at $ORC_TEST_SSHD. Install openssh-server or set ORC_TEST_SSHD." >&2; exit 1; }
 ctest --test-dir "$b" --output-on-failure -j"${JOBS:-2}"
+PATH="$(realpath "$b"):$PATH" python3 -B contrib/orcspace/test_orcspace.py -v
 python3 -B tests/bench.py "$b/orc"
 python3 -B tests/bench_remote.py "$b/orc" --sshd="$ORC_TEST_SSHD"
 "$b/orc" version

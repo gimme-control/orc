@@ -33,9 +33,9 @@ git -C "$clone" config user.name "Orc"
 git -C "$clone" config user.email "orc@localhost"
 git -C "$clone" config orc.project "$project"
 printf '{"v":"1","op":"init","project":"%s"}\n' "$project" | ORC_HOME=$state "$orc" serve --project "$project" >/dev/null
-# Agents run as another user, so only programs that everyone can run count.
-agents=$(PATH=/usr/local/bin:/usr/bin:/bin installed_agents)
-[[ -n $agents ]] || { echo "No agent is installed on the server for all users" >&2; exit 4; }
+agent_path=$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+agents=$(PATH=$agent_path installed_agents)
+[[ -n $agents ]] || { echo "No agent is installed for this account" >&2; exit 4; }
 worker="$orc worker --project $project --name $(machine_name) --chats --agent $agents --concurrency 2"
 # Jobs can now be queued for this machine. A worker that is busy has already said this.
 (cd "$clone" && ORC_HOME=$state $worker --join) || true
@@ -50,12 +50,12 @@ CollectMode=inactive-or-failed
 [Service]
 User=$USER
 WorkingDirectory=$clone
-Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$agent_path
 Environment=ORC_UNIT=%n
 Environment=ORC_HOME=$state ORC_MACHINE_SLOTS=2
 Environment=ORC_JOB_TIMEOUT=7200 ORC_MIN_DISK_MIB=2048 ORC_MIN_FREE_MIB=768
 UMask=0077
-ExecStart=$worker --drain --push --save "bash $scripts/isolated.sh --save" -- bash $scripts/job.sh bash $scripts/isolated.sh
+ExecStart=$worker --drain --push -- bash $scripts/job.sh
 KillMode=mixed
 TimeoutStopSec=60
 EOF
