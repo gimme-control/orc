@@ -639,7 +639,7 @@ class App:
             self.put(0, x, name, curses.A_BOLD if here else self.dim)
             x += len(name) + 3
         if not self.order:
-            text = ("No projects yet. Run orc init in one." if not self.projects else "Checking..." if self.loading else
+            text = ("No projects yet. Run orc init in one." if not self.projects else "Checking..." if self.loading and not self.stamp else
                     "Nothing here yet. What is over comes here." if self.archive else
                     "Nothing waits for you. Press n to give an agent a job, or to chat with one.")
             self.put(2, 3, text, self.dim)

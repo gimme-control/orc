@@ -124,6 +124,25 @@ class Controls(unittest.TestCase):
             self.type(*keys)
         return rows.call_args and [a for a in rows.call_args.args if a != rows.call_args.args[5]]
 
+    def test_empty_list_stays_still_during_refresh(self):
+        app = self.app
+        app.jobs = {}
+        app.arrange()
+        app.put = self.mock()
+        app.dim = 0
+        def message():
+            app.draw_list(20, 80)
+            return app.put.call_args[0][2]
+        app.loading = 1
+        self.assertEqual(message(), "Checking...")
+        app.loaded("a", [], None, time.time())
+        for app.archive in (False, True):
+            app.loading = 0
+            idle = message()
+            self.assertNotEqual(idle, "Checking...")
+            app.loading = 1
+            self.assertEqual(message(), idle)
+
     def test_the_server_comes_first_and_what_is_off_last(self):
         self.workers()
         self.assertEqual(self.app.where("a"), [("claude", "oracle", True), ("codex", "oracle", True), ("codex", "laptop", True),
