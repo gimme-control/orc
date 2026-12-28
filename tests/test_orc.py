@@ -797,6 +797,57 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         for line in result.splitlines():
             self.assertIn("error", json.loads(line))
 
+    def test_version_three_adds_titles_and_usage_once(self):
+        import sqlite3
+        self.orc("run", "before upgrade")
+        self.worker("print(42)")
+        self.db("DROP TABLE titles")
+        self.db("DROP TABLE meters")
+        self.orc("title", 1, "after upgrade")
+        with sqlite3.connect(self.home / "orc.sqlite3") as db:
+            version = db.execute("pragma schema_version").fetchone()
+            self.assertEqual(self.show()["prompt"], "before upgrade")
+            self.assertEqual(self.show()["title"], "after upgrade")
+            self.assertEqual(self.orc("usage")[0]["metered"], "0")
+            self.assertEqual(db.execute("pragma schema_version").fetchone(), version)
+            self.assertEqual(db.execute("pragma integrity_check").fetchone(), ("ok",))
+
+    def test_workspace_alias_checks_the_exact_session(self):
+        self.orc("run", "demo")
+        self.worker("print(42)", "--name", "desk", "--host", "trusted")
+        self.orc("workspace", 1, "path", ok=False)
+        self.env["ORC_ATTACH"] = "desk=other"
+        self.orc("workspace", 1, "path", ok=False)
+        self.env["ORC_ATTACH"] = "desk=trusted"
+        fake = self.home / "ssh"
+        fake.write_text('#!/bin/sh\nwhile [ "$1" != env ]; do shift; done\n'
+                        'test "$2" = ORC_ATTACH=local || exit 1\n'
+                        'test "$3" = ORC_WORKSPACE_SESSION=' + self.show()["session"] + ' || exit 1\n'
+                        'export "$2" "$3"; shift 4; exec ' + Orc + ' "$@"\n')
+        fake.chmod(0o700)
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        tree = Path(self.orc("workspace", 1, "path")[0]["path"])
+        self.env.update(ORC_ATTACH="local", ORC_WORKSPACE_SESSION="orc-1-wrong")
+        self.orc("workspace", 1, "path", ok=False)
+        del self.env["ORC_WORKSPACE_SESSION"]
+        tree.rename(tree.with_name("missing"))
+        self.orc("workspace", 1, "path", ok=False)
+
+    def test_bad_usage_is_unreported(self):
+        for value in ("12 34extra", "1 2 3", "1+2", "-1 5", "7", "2147483648 0"):
+            self.orc("run", "count")
+            self.worker(f"import os; open(os.environ['ORC_USAGE_FILE'], 'w').write({value!r})")
+        self.assertEqual(self.orc("usage")[0]["metered"], "0")
+
+    def test_incomplete_remote_snapshot(self):
+        self.orc("run", "edit")
+        self.worker("open('file', 'w').write('ok')")
+        self.db("UPDATE runs SET detail='push failed, changes retained for review'")
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.orc("chat", "--from", 1, ok=False)
+        self.assertEqual(self.show()["status"], "review")
+        self.assertFalse((self.repo / "file").exists())
+
     def test_active_assignments(self):
         self.orc("run", "Fix retry\nSensitive details")
         self.orc("run", "private task", "--private")
@@ -913,6 +964,7 @@ Path(os.environ['ORC_USAGE_FILE']).write_text('10 4')
         self.assertFalse((self.repo/"feature").exists())
         self.assertIn("unfinished", self.run_cmd(Orc, "workspace", "1", "diff"))
         (tree/"unfinished").unlink()
+        self.orc("chat", "--from", "", "ambiguous", ok=False)
         self.orc("chat", "--from", 1, "--base", "HEAD", "ambiguous", ok=False)
         self.orc("chat", "--from", 1, "--agent", "codex", "--model", "next", "Review it")
         next_chat = self.show(2)

@@ -598,9 +598,14 @@ struct Attempt {
         }
         Row result{{"status", outcome}, {"detail", detail}};
         int input, output;
-        if (std::ifstream tokens(dir / "tokens"); tokens >> input >> output && input >= 0 && output >= 0) {
-          result["input_tokens"] = to_string(input);
-          result["output_tokens"] = to_string(output);
+        std::error_code error;
+        if (fs::is_regular_file(dir / "tokens", error)) {
+          std::ifstream tokens(dir / "tokens");
+          if (tokens >> input && std::isspace(tokens.peek()) && tokens >> output && input >= 0 && output >= 0 &&
+              (tokens >> std::ws).eof()) {
+            result["input_tokens"] = to_string(input);
+            result["output_tokens"] = to_string(output);
+          }
         }
         lease.ask("finish", result);
         fs::remove(kept());

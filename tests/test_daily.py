@@ -1383,13 +1383,21 @@ final = 'answered ' + input()
         self.other_repo("second")
         self.worker(self.prelude + """
 log('env', dict(os.environ))
-for op in ('run x', 'chat', 'attach 2', 'stop 2', 'retry 2', 'close 2 x', 'init', 'serve', 'watch 2', 'status',
+for extra in ([], ['--local']):
+    log('brief', json.loads(subprocess.check_output([os.environ['ORC_BIN'], '--json', 'status', *extra])))
+for op in ('run x', 'chat', 'attach 2', 'stop 2', 'retry 2', 'close 2 x', 'init', 'serve', 'watch 2', 'status --project second',
+           'usage', 'title 2 changed', 'workspace 2 path',
            'worker --once -- true', 'merge 2', 'diff 2', 'doctor', 'memo 2 x', 'show 1 --project second'):
     for extra in ([], ['--local']):
         r = subprocess.run([os.environ['ORC_BIN'], *op.split(), *extra], capture_output=True, stdin=subprocess.DEVNULL)
         if not r.returncode: log('allowed', op)
 """, "--name", "w")
         self.assertEqual(self.logged("allowed"), [])
+        self.assertEqual(len(self.logged("brief")), 2)
+        for shared in self.logged("brief"):
+            self.assertEqual({job["title"] for job in shared}, {"x", "other"})
+            for job in shared:
+                self.assertEqual(set(job), {"id", "status", "agent", "worker", "title"})
         self.assertEqual((self.show(2)["status"], self.show(2)["memo"], len(self.orc("log"))), ("queued", "", 2))
         lease = self.sql("SELECT token FROM runs")[0][0]
         self.assertNotIn(lease, json.dumps(self.logged("env")))

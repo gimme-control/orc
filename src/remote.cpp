@@ -22,6 +22,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   const auto id = to_string(number(t.at("id")));
   require(!t.at("session").empty(), "no worktree yet");
   const auto label = project_name(t.at("session"));
+  require(env("ORC_WORKSPACE_SESSION", label) == label, "worker session mismatch");
   require(label.starts_with("orc-" + id + "-") && t.at("branch") == "orc/" + label && is_commit(t.at("base")),
           "invalid worktree identity");
   require(tool == "path" || tool == "files" || tool == "search" || tool == "shell" || tool == "edit" || tool == "diff",
@@ -37,7 +38,8 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   }
   if (!host.empty()) {
     Args command{"ssh", tool == "path" ? "-T" : "-tt", "-oServerAliveInterval=15", "--", name(host),
-                 "env", "ORC_ATTACH=local", ".local/bin/orc", "workspace", id, tool, "--project", project_name(c.project)};
+                 "env", "ORC_ATTACH=local", "ORC_WORKSPACE_SESSION=" + label, ".local/bin/orc",
+                 "workspace", id, tool, "--project", project_name(c.project)};
     if (machine)
       command.push_back("--json");
     return terminal(command);
@@ -50,6 +52,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
     std::cout << (machine ? json(Rows{{{"path", tree.string()}, {"worker", t.at("worker")}}}) : tree.string()) << '\n';
     return 0;
   }
+  unsetenv("ORC_WORKSPACE_SESSION");
   fs::current_path(tree);
   if (tool == "diff") {
     // Don't stage untracked files merely to make them visible during review.

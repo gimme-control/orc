@@ -219,6 +219,10 @@ int open_chat(Call &k) {
 
 // Workspace tools can edit files after the worker has saved its last commit.
 void check_saved(const Row &task) {
+  require(task.at("run_status") != "lost", "check the disconnected worker before using its branch");
+  require(task.at("detail").find("NOT committed") == string::npos &&
+              task.at("detail").find("push failed") == string::npos,
+          "work was not saved or pushed, inspect the worker before using this branch");
   if (task.at("session").empty() || task.at("run_status") == "running")
     return;
   const auto tree = home / "runs" / project_name(task.at("session")) / "work";
@@ -239,7 +243,9 @@ int submit(Call &k) {
   p["tags"] = o.get("--requires");
   p["parent"] = o.get("--parent");
   p["private"] = o.flag("--private") ? "1" : "0";
-  const auto from = chat ? o.get("--from") : "";
+  const bool handoff = chat && std::find(o.args.begin(), o.args.end(), "--from") != o.args.end();
+  const auto from = handoff ? o.get("--from") : "";
+  require(!handoff || !from.empty(), "expected a source ID for --from");
   const auto base = from.empty() ? o.get("--base", "HEAD") : "";
   p["prompt"] = chat && o.args.empty() && o.cmd.empty() ? "" : text(o);
   end(o);
@@ -249,8 +255,6 @@ int submit(Call &k) {
     require(source.at("run_status") != "running" && source.at("status") != "queued" &&
                 source.at("status") != "lost" && !source.at("branch").empty(),
             "finish or stop the session before switching agents");
-    require(source.at("detail").find("NOT committed") == string::npos &&
-                source.at("detail").find("push failed") == string::npos, "save the worktree before switching agents");
     require((hosted(k.c) && source.at("host") == ".") || has_ref("refs/heads/" + source.at("branch")),
             "source branch unavailable here, fetch the branch before switching agents");
     check_saved(source);
@@ -300,6 +304,7 @@ int reply(Call &k) {
     if (k.named)
       check_name(k.c.project);
     require(p["body"].find_first_not_of(" \t\r\n") != string::npos, "empty message");
+    check_saved(task);
     auto next = follow_up(k.c, task, p["body"]);
     next["request_id"] = p["request_id"];
     from = next.extract("branch").mapped();
