@@ -284,12 +284,23 @@ int reply(Call &k) {
   auto [o, p] = std::tie(k.o, k.p);
   if (!k.agent)
     p["request_id"] = o.get("--request-id");
+  const bool note = !k.agent && o.flag("--note");
+  const bool answering = !k.agent && !note && o.flag("--answer");
   if (!k.agent || o.args.size() + o.cmd.size() > 1)
     take_id(k);
   p["body"] = text(o);
   end(o);
   if (k.agent)
     return answer(k, "reply", k.c.ask("reply", p));
+  // The session may have changed state since the user started writing.
+  if (note || answering) {
+    const string op = note ? "send" : "resume";
+    auto rows = k.c.ask(op, p);
+    rows.at(0)["reply"] = note ? "noted" : "answered";
+    if (note)
+      k.view.note = "The agent is not told.";
+    return answer(k, op, rows);
+  }
   const auto task = job(k);
   const auto &status = task.at("status");
   string op = "send", became = "noted", from; // for --json

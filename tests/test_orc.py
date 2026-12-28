@@ -848,6 +848,15 @@ sys.stdout.write(os.environ['ORC_ID']*524288)
         self.assertEqual(self.show()["status"], "review")
         self.assertFalse((self.repo / "file").exists())
 
+    def test_explicit_reply_intent_cannot_start_work(self):
+        self.orc("run", "task")
+        self.worker("print(42)")
+        self.orc("reply", 1, "--answer", "yes", ok=False)
+        self.orc("reply", 1, "--answer", "--note", "ambiguous", ok=False)
+        self.assertEqual(self.orc("reply", 1, "--note", "later")[0]["reply"], "noted")
+        self.assertEqual(len(self.orc("log")), 1)
+        self.assertEqual(self.show()["thread"][-1]["body"], "later")
+
     def test_active_assignments(self):
         self.orc("run", "Fix retry\nSensitive details")
         self.orc("run", "private task", "--private")

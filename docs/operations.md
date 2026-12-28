@@ -150,6 +150,11 @@ orc reply 3 "Keep the current interface and proceed"
 
 The worker checks for decisions every second locally and every four seconds over SSH, and stops the job's process group until the answer comes. That is not instant, and does not stop other machines or services the job uses. Restrict permissions for irreversible actions separately. If the process has ended, `reply` starts a new job.
 
+Use `orc reply ID --note TEXT` to save a note even if the job has ended.
+Use `orc reply ID --answer TEXT` to answer a pending question. It fails if
+the job is no longer waiting. Neither form starts another job. Orcspace uses
+these forms so a change of state while typing cannot start new work.
+
 ### Transport
 
 Worker slots reuse an ordered SSH session across claims, uploads and results. A separate monitor connection handles heartbeats for long runs. Log records carry up to 128 KiB of raw output each. Each exchange has a 25-second deadline. A timeout, malformed reply or disconnect closes the stream. A fresh request opens a new session. Orc never repeats a claim, assignment or message after losing its acknowledgment. Heartbeats, log chunks and results are safe to repeat, so workers do.

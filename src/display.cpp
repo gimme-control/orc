@@ -1414,10 +1414,11 @@ const std::vector<Command> &commands() {
        "  --yes   stop a running job without asking",
        "orc attach 12"},
       {"reply", "Decide", "ID TEXT", "Answer an agent, or go on with a job that has ended",
-       "orc reply ID TEXT [--request-id KEY]",
+       "orc reply ID TEXT [--note | --answer] [--request-id KEY]",
        "A waiting agent continues with your answer. After the job has ended a new one starts from\n"
        "its changes, with the same agent and machine, and gets TEXT, the earlier task and its report.\n"
        "While the job works this only saves a note on it. The agent is not told.\n"
+       "--note only saves text. --answer requires an open question. Neither starts a job.\n"
        "Inside a job, \"$ORC_BIN\" reply TEXT posts to the job's own thread.",
        "orc reply 12 \"Yes, keep the public API\"\norc reply 12 \"Now add a test for it\""},
       {"merge", "Decide", "ID", "Merge the job into your current branch and close it", "orc merge ID",
