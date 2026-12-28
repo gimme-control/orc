@@ -93,13 +93,15 @@ def wrap(text, room):
         raw = re.sub(r"\*\*(\S(?:.*?\S)?)\*\*", r"\1", head[1] if head else raw.rstrip())
         lead = re.match(r"\s*(?:[-*•] |\d+[.)] )?", raw)[0][:room//2]
         first, rest = lead, raw[len(lead):]
-        while width(first + rest) > room:
+        while True:
             cut, used = 0, width(first)
             for i, c in enumerate(rest):
                 used += width(c)
                 if used > room:
                     break
                 cut = i + 1
+            else:
+                break
             space = rest.rfind(" ", 0, cut + 1)
             if space > 0:
                 cut = space
@@ -341,7 +343,7 @@ class App:
         self.picks = {"new": ["", "", ""], "models": {}, **cache.get("picks", {})}
         self.errors, self.details = {}, {}
         self.online = None  # not known until orc answers
-        self.loading, self.last = 0, 0  # answers to wait for, and when we asked
+        self.loading, self.last = set(), 0  # answers to wait for, and when we asked
         self.changed = 0  # when we last changed something ourselves
         self.archive, self.sel, self.place, self.top, self.touched = False, None, 0, 0, False
         self.left = None, 0  # where you left the other list: the cursor and the top
@@ -383,19 +385,22 @@ class App:
 
     def refresh(self):
         self.last = now = time.time()
-        if self.loading:
-            return
         self.projects = projects()
+        self.errors = {p: e for p, e in self.errors.items() if p in self.projects}
         self.jobs = {p: j for p, j in self.jobs.items() if p in self.projects}
         for project, repo in self.projects.items():
+            if project in self.loading:
+                continue
             if project not in self.workers:
                 self.load_workers(project)
-            self.loading += 1
+            self.loading.add(project)
             self.background(lambda p=project, r=repo: rows(r, "log", "--project", p),
                             lambda result, error, p=project: self.loaded(p, result, error, now))
 
     def loaded(self, project, result, error, asked):
-        self.loading -= 1
+        self.loading.discard(project)
+        if project not in self.projects:
+            return
         if asked < self.changed:  # it may not know yet what you did
             self.last = 0
             return
@@ -406,6 +411,14 @@ class App:
             before = {j["id"]: j["status"] for j in self.jobs.get(project, [])}
             new = [j for j in result if str(j.get("id", "")).isdigit()]
             for j in new:
+                # A refresh can beat "attach" to the coordinator. Keep the reopened
+                # chat selected until it leaves the archive or the window exits.
+                window = self.windows.get((project, j["id"]))
+                if window and window.get("reopening"):
+                    if j["status"] == "completed":
+                        j["status"] = "queued"
+                    else:
+                        window.pop("reopening")
                 if before.get(j["id"]) != j["status"]:
                     self.details.pop((project, j["id"]), None)
             mail = {self.row(j) for j in self.threads if self.needs(j)}
@@ -414,8 +427,7 @@ class App:
             if self.stamp and {self.row(j) for j in self.threads if self.needs(j)} - mail:
                 curses.beep()
             self.stamp = time.time()
-        if not error or len(self.errors) >= len(self.projects):
-            self.online = not error
+        self.online = not self.errors
         self.arrange()
         if not self.loading and not self.errors:
             self.remember()
@@ -572,8 +584,8 @@ class App:
                 continue
             self.details[key] = {}
             at = (job["id"], "--project", job["project"])
-            def got(result, error, key=key):
-                self.details.get(key, {}).update(result or {})
+            def got(result, error, detail=self.details[key]):
+                detail.update(result or {})
                 self.paper = None
             self.background(lambda repo=repo, at=at: rows(repo, "show", *at)[0], got)
             if job.get("branch") and job["status"] not in BUSY:
@@ -655,8 +667,13 @@ class App:
             text = ("No projects yet. Run orc init in one." if not self.projects else "Checking..." if self.loading and not self.stamp else
                     "Nothing here yet. What is over comes here." if self.archive else
                     "Nothing waits for you. Press n to start a conversation.")
-            self.put(2, 3, text, self.dim)
+            for y, (line, _) in enumerate(wrap(text, max(1, w - 4)), 2):
+                if y >= room + 2:
+                    break
+                self.put(y, 3, line, self.dim)
             return
+        if not self.wide and room > 1 and self.job():
+            self.put(1, 1, self.session_info(self.job(), w - 2), self.dim)
         # Headings take a line, and one above them
         lines, here = [], 0
         for item in self.list:
@@ -691,16 +708,19 @@ class App:
         self.put(y, at + 1, status, getattr(self, COLORS.get(status, "dim")))
         self.put(y, at + 11, right, self.dim)
 
+    def session_info(self, j, room):
+        worker = j.get("worker") or next((tag[1:] for tag in j.get("tags", "").split(",") if tag.startswith("@")), "pending")
+        info = [j.get("agent") or "default", j.get("model") or "default model", worker, j.get("branch")]
+        if kind(j) == "chat" and j.get("parent"):
+            info.insert(0, "from #" + j["parent"])
+        return fit(clean("  ".join(x for x in info if x)), room)
+
     def draw_job(self, room, w):
         """The right side, or all of a small screen: a chat, what a job does, or all about it."""
         j, margin = self.job(), 1 if w < 60 else 3
         if not j:
             return
-        worker = j.get("worker") or next((tag[1:] for tag in j.get("tags", "").split(",") if tag.startswith("@")), "pending")
-        info = [j.get("agent") or "default", j.get("model") or "default model", worker, j.get("branch")]
-        if kind(j) == "chat" and j.get("parent"):
-            info.insert(0, "from #" + j["parent"])
-        self.put(1, 1, fit(clean("  ".join(x for x in info if x)), w - 2), self.dim)
+        self.put(1, 1, self.session_info(j, w - 2), self.dim)
         self.bar(w, f"{j['project']}  {j['root']}" + f"  {self.title(j)}"*bool(self.view), self.state(j))
         if self.view:
             self.draw_view(room, w)
@@ -828,6 +848,8 @@ class App:
     def foot(self, h, w):
         """The last lines: what you write, what happened, and the keys."""
         light = "" if self.online is None else "● online" if self.online else "● offline"
+        if self.errors and len(self.errors) < len(self.projects):
+            light = "● partly offline"
         box, lines = self.box, []
         if self.ask:
             lines = [(self.ask[0] + "  y / n", self.yellow | curses.A_BOLD)]
@@ -835,8 +857,7 @@ class App:
             lines = [(t, self.yellow) for t, _ in wrap(self.message or self.busy, w - 2)][:max(1, h//2)]
         elif self.errors and not box:
             project, text = next(iter(self.errors.items()))
-            lines = [(fit(f"{project}: {text.splitlines()[0]}. Showing the list from {ago(self.stamp)}"
-                          + ("" if ago(self.stamp) == "now" else " ago") + ".", w - 2), self.red)]
+            lines = [(fit(f"{project}: {text.splitlines()[0]}. This list may be out of date.", w - 2), self.red)]
         if box or not lines or self.message and not self.ask and not self.busy and h >= 12:
             hints = [""]
             for key in self.hints():
@@ -936,6 +957,9 @@ class App:
             self.tools = {k: p for k, p in self.tools.items() if p in panes}
         return self.tools
 
+    def editing(self, job):
+        return any(key == self.key(job) and tool in ("edit", "files") for key, tool in self.open_tools())
+
     def share_title(self, job):
         def publish(text):
             self.drafts.pop(self.box.key, None)
@@ -965,6 +989,7 @@ class App:
         window, pane = p.stdout.strip().split()
         self.windows[key] = dict(id=window, pane=pane, size="", text=[], inside="1", here=time.time())
         if self.archive:
+            self.windows[key]["reopening"] = True
             job["status"] = "queued"
             self.did()
             self.show(self.row(job))
@@ -1077,7 +1102,7 @@ class App:
             self.ask = question, yes
 
     def merge(self, job):
-        if any(key == self.key(job) and tool in ("edit", "files") for key, tool in self.open_tools()):
+        if self.editing(job):
             self.message = "Save and close the editor before merging. Use w or f to return to it."
             return
         repo, chain, what, chat = self.projects[job["project"]], self.chain(job), self.name(job), kind(job) == "chat"
@@ -1206,7 +1231,14 @@ class App:
         box, (names, now) = self.box, self.choices()
         to = (now + step) % max(1, len(names))
         if box.field == "project":
+            self.keep()
+            previous = box.key
             box.project = names[to]
+            box.key = f"new/{box.kind}/{box.project}"
+            if box.text.strip() and not self.drafts.get(box.key, {}).get("text") and box.key not in self.sending:
+                self.drafts[box.key] = self.drafts.pop(previous)
+                save("drafts.json", self.drafts)
+            self.compose(box)
         elif box.field == "model":
             box.pick[2] = names[to] if to else ""
         elif names:
@@ -1307,6 +1339,9 @@ class App:
         self.background(lambda: work(request), done)
 
     def handoff(self, job):
+        if self.editing(job):
+            self.message = "Save and close the editor before switching agents. Use w or f to return to it."
+            return
         if job["status"] == "lost":
             self.message = "Check the disconnected worker before switching agents."
             return
@@ -1325,9 +1360,17 @@ class App:
     def new(self, mode="chat", source=None):
         project = self.here()
         self.load_workers(project)  # what is shown is brought up to date
-        key = "new" if mode == "chat" else "new-job"
+        key = f"new/{mode}/{project}"
         if source:
             key = "handoff/" + "/".join(self.key(source))
+        elif key not in self.drafts:
+            # Older drafts had only one slot. Claim it once on first use.
+            legacy = "new-job" if mode == "job" else None
+            if mode == self.picks.get("kind", "chat"):
+                legacy = "new"
+            if legacy in self.drafts:
+                self.drafts[key] = self.drafts.pop(legacy)
+                save("drafts.json", self.drafts)
         box = Box(key, "New", *KINDS[mode], self.begin, project, self.picks["new"])
         box.kind, box.source = mode, source
         if source:
@@ -1365,10 +1408,12 @@ class App:
 
     def reply(self, job):
         project, to, asked = job["project"], self.latest(job), job["status"] == "blocked"
+        intent = ["--answer"] if asked else ["--note"] if to["status"] in BUSY else []
         def work(request):
             text = self.drafts[box.key]["text"]
-            return rows(self.projects[project], "reply", to["id"], "--project", project, "--request-id", request, "--", text)[0]
+            return rows(self.projects[project], "reply", to["id"], *intent, "--project", project, "--request-id", request, "--", text)[0]
         def said(made):
+            self.details.pop(self.key(to), None)
             if made["reply"] == "started":
                 self.message = f"Sent. An agent goes on with {self.name(job)}."
                 self.add(project, made["id"], parent=to["id"], prompt=box.text.strip(), agent=to.get("agent", ""), policy="submitted")
@@ -1381,8 +1426,10 @@ class App:
                   "Your answer. The agent waits for it." if asked else "What should happen next? An agent goes on with it.",
                   lambda text: self.send("Sending...", [], work, said))
         if to["status"] in BUSY:
-            box.name, box.verb = "Note on " + job["root"], "save note"
-            box.hint = "Saved in this conversation. The running agent will not receive it."
+            box.verb = "save note"
+            if to["status"] == "running":
+                box.name = "Note on " + job["root"]
+            box.hint = "Saved in this conversation. The agent will not receive it."
         box.about = self.title(job)
         if self.wide:
             self.saw(job)

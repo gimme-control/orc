@@ -40,6 +40,11 @@ class Text(unittest.TestCase):
         squash = lambda s: "".join(s.split()).replace("#", "")
         self.assertEqual(squash("".join(lines)), squash(text))
 
+    def test_long_unicode_report_in_a_tiny_preview(self):
+        text = "雪" * 20000
+        lines = [line for line, _ in orcspace.wrap(text, 5)]
+        self.assertEqual(lines, ["雪雪"] * 10000)
+
     def test_every_character_you_write_has_its_place(self):
         for text in ("", "one two three four", "a\n\nb\n", "x"*25, "雪"*9 + " y", "ab  " * 8):
             rows = list(orcspace.places(text, 10))
@@ -136,14 +141,14 @@ class Controls(unittest.TestCase):
         def message():
             app.draw_list(20, 80)
             return app.put.call_args[0][2]
-        app.loading = 1
+        app.loading = {"a"}
         self.assertEqual(message(), "Checking...")
         app.loaded("a", [], None, time.time())
         for app.archive in (False, True):
-            app.loading = 0
+            app.loading = set()
             idle = message()
             self.assertNotEqual(idle, "Checking...")
-            app.loading = 1
+            app.loading = {"a"}
             self.assertEqual(message(), idle)
 
     def test_the_server_comes_first_and_what_is_off_last(self):
@@ -251,6 +256,58 @@ class Controls(unittest.TestCase):
         self.type("task", "\x1b", "n")
         self.assertEqual(self.app.box.text, "private")
 
+    def test_new_drafts_stay_with_the_project(self):
+        self.workers()
+        for key in ("n", "N"):
+            self.type(key, "alpha", "\x1b", "j", key)
+            self.assertEqual(self.app.box.text, "")
+            self.type("beta", "\x1b", "k", key)
+            self.assertEqual(self.app.box.text, "alpha")
+            self.type("\x1b")
+
+    def test_switching_project_before_typing_saves_in_the_destination(self):
+        self.workers()
+        self.type("n", "\t", "\t", "\t", orcspace.curses.KEY_DOWN, "beta", "\x1b", "n")
+        self.assertEqual(self.app.box.text, "")
+        self.type("\x1b", "j", "n")
+        self.assertEqual(self.app.box.text, "beta")
+
+    def test_slow_project_does_not_hold_up_another_refresh(self):
+        from unittest.mock import patch
+        app = self.app
+        app.loading = {"a"}
+        app.workers = {"a": [], "b": []}
+        app.background = self.mock()
+        with patch.object(orcspace, "projects", return_value=app.projects):
+            app.refresh()
+            app.refresh()
+        app.background.assert_called_once()
+        app.loaded("a", None, "No route", time.time())
+        app.loaded("b", [dict(id="1", status="running")], None, time.time())
+        self.assertFalse(app.online)
+        self.assertEqual(app.errors, {"a": "No route"})
+
+    def test_late_preview_cannot_replace_newer_details(self):
+        callbacks = []
+        app = self.app
+        app.background = lambda _, done: callbacks.append(done)
+        app.look_up(app.job())
+        app.details.clear()
+        app.look_up(app.job())
+        callbacks[1]({"memo": "finished"}, None)
+        callbacks[0]({"memo": "running"}, None)
+        self.assertEqual(app.details[app.sel]["memo"], "finished")
+
+    def test_reopening_keeps_selection_until_the_worker_answers(self):
+        app = self.app
+        app.job().update(policy="chat", status="queued")
+        app.windows[app.sel] = dict(reopening=True)
+        app.loading = {"a"}
+        app.touched = True
+        app.loaded("a", [dict(id="1", policy="chat", status="completed")], None, time.time())
+        self.assertEqual(app.sel, ("a", "1"))
+        self.assertEqual(app.job()["status"], "queued")
+
     def test_what_fails_is_kept_and_keeps_its_request(self):
         self.workers()
         requests = []
@@ -258,7 +315,7 @@ class Controls(unittest.TestCase):
             self.sent(*keys, error="offline")
             self.assertIn("offline", self.app.message)
             self.assertEqual(self.app.box.text, "do it")  # one key tries again
-            requests.append(self.app.drafts["new"]["request"])
+            requests.append(self.app.drafts[self.app.box.key]["request"])
         self.assertEqual(requests[0], requests[1])
         self.assertNotEqual(requests[1], requests[2])  # orc refuses the same request for another agent
 
@@ -277,7 +334,7 @@ class Controls(unittest.TestCase):
 
     def test_an_old_answer_does_not_undo_what_you_did(self):
         app = self.app
-        app.loading, before = 1, orcspace.time.time() - 1
+        app.loading, before = {"a"}, orcspace.time.time() - 1
         app.add("a", "2", prompt="new")
         app.loaded("a", [dict(id="1", status="running")], None, before)
         self.assertEqual([j["id"] for j in app.jobs["a"]], ["1", "2"])
@@ -354,8 +411,9 @@ class Controls(unittest.TestCase):
         with patch.object(orcspace, "tmux", return_value=self.mock(returncode=0, stdout="%5\n")) as tmux:
             self.type("w", "w")
             self.assertEqual(tmux.call_args.args, ("select-window", "-t", "%5", ";", "select-pane", "-t", "%5"))
-            self.type("m")
-            self.assertIn("Save and close", app.message)
+            for key in ("m", "s"):
+                self.type(key)
+                self.assertIn("Save and close", app.message)
             self.assertTrue(app.press("q"))
             self.assertTrue(app.press("n"))
             self.assertTrue(app.press("q"))
@@ -669,6 +727,58 @@ class Screen(unittest.TestCase):
         (self.tmp/"down").unlink()
         self.see("● online", gone=("No route to host", "● offline"))
 
+    def test_legacy_draft_survives_offline_start(self):
+        self.job("Cached job", "echo x > made")
+        self.open()
+        self.see("Cached job", "online")
+        self.keys("q")
+        self.see("LEFT 0")
+        self.tmux("kill-server")
+        legacy = self.tmp/"mail"
+        cache = json.loads((legacy/"cache.json").read_text())
+        cache["picks"]["kind"] = "job"
+        (legacy/"cache.json").write_text(json.dumps(cache))
+        (legacy/"drafts.json").write_text(json.dumps({"new": {"text": "Older job draft"}}))
+        before = {f.name: f.read_bytes() for f in legacy.iterdir()}
+        self.env.pop("ORCSPACE_HOME")
+        self.env.update(HOME=str(self.tmp), ORCMAIL_HOME=str(legacy))
+        (self.tmp/"down").touch()
+        self.open()
+        self.see("Cached job", "offline")
+        self.keys("n")
+        self.see("New   chat", gone=("Older job draft",))
+        self.keys("Escape", "N")
+        self.see("Older job draft")
+        self.keys("Escape", "q")
+        self.see("LEFT 0")
+        self.assertEqual(before, {f.name: f.read_bytes() for f in legacy.iterdir()})
+
+    def test_same_number_in_two_projects(self):
+        self.job("One here", "echo alpha > made")
+        home = self.env["ORC_HOME"]
+        self.env["ORC_HOME"] = str(self.tmp/"second")
+        other = self.project("other")
+        self.job("One there", "echo beta > made", other)
+        self.env["ORC_HOME"] = home
+        shutil.copy(self.tmp/"second/checkouts/other.json", self.tmp/"state/checkouts")
+        self.tool("orc", f'if [[ $PWD = "{other}" ]]; then export ORC_HOME="{self.tmp}/second"; fi\nexec "{ORC}" "$@"')
+        self.env["GIT_PAGER"] = "cat"
+        self.open((80, 24))
+        self.see("1  One here", "1  One there")
+        self.keys("g")
+        for size in (80, 90, 104, 105, 120, 160):
+            self.tmux("resize-window", "-t", "m", "-x", size, "-y", 24)
+            self.see("orc/orc-1-", "default model")
+        self.keys("j", "T")
+        self.write("Other project only")
+        self.keys("Enter")
+        self.see("Other project only", "One here")
+        self.keys("d")
+        self.see("+beta", "Press Enter", gone=("+alpha",))
+        self.keys("Enter", "k", "d")
+        self.see("+alpha", "Press Enter", gone=("+beta",))
+        self.assertNotIn("title", self.rows("show", 1)[0])
+
     def test_small_and_odd_windows(self):
         self.job("雪"*80, "echo x > made")
         self.open((40, 8))
@@ -822,7 +932,7 @@ class Screen(unittest.TestCase):
         s = self.see("You", "Now add a test", "Added made", "q back", gone=("This continues",))
         self.assertLess(s.index("Now add a test"), s.index("Added made"))  # the newest first
         self.keys("r")
-        self.see("Reply to 1   Add it")
+        self.see("Reply to 1   Add it", "save note", "agent will not receive it")
         self.keys("Escape")
         self.see("Added made", "q back", gone=("Reply to 1", "tab archive"))
 
@@ -882,6 +992,19 @@ class Screen(unittest.TestCase):
         self.keys("Enter")
         self.see("An agent goes on with job 1")
         self.assertIn("Precious words", self.rows("show", 2)[0]["prompt"])
+
+    def test_note_stays_a_note_if_the_job_finishes_while_typing(self):
+        self.sh(ORC, "run", "A quick job")
+        self.open((80, 24))
+        self.see("A quick job", "queued")
+        self.keys("r")
+        self.see("save note")
+        self.write("Personal reminder")
+        self.sh(ORC, "worker", "--once", "--", "true")
+        self.keys("Enter")
+        self.see("Saved as a note")
+        self.assertEqual(len(self.rows("log")), 1)
+        self.assertEqual(self.rows("show", 1)[0]["thread"][-1]["body"], "Personal reminder")
 
     def test_new_job(self):
         self.project("other")

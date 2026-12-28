@@ -18,6 +18,7 @@ With the default location it can read previous Orcmail state without modifying i
 Press **n**, type your message and press Enter. Tab selects the harness and
 machine, model, then project if you have several. Type a custom model or use
 the arrows. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves a draft.
+Drafts are separate for each project and for chats and unattended jobs.
 Ask the harness to implement something in the same conversation. **Ctrl-q**
 returns to the list and leaves that session running.
 
@@ -39,7 +40,7 @@ returns to the list and leaves that session running.
 At 105 columns the list and preview appear together. In a live conversation
 at 90 columns or wider, worktree tools open beside the chat. **Ctrl-]** changes
 panes. After Ctrl-q, press the same tool key to return to an open pane.
-Close the tool normally when done. Save editor buffers before quitting.
+Close the tool normally when done. Save and close editors before merging or switching agents.
 See [workspace behavior](../../docs/operations.md#handoffs-and-workspace-tools)
 for remote routing and what carries across a handoff.
 
