@@ -53,10 +53,33 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   }
   unsetenv("ORC_WORKSPACE_SESSION");
   fs::current_path(tree);
+  const Args quiet{"git", "diff", "--no-ext-diff", "--quiet", t.at("base")};
+  // isolated.sh leaves this file when its agent works on a private copy. That is saved to this
+  // worktree when the agent ends, so until then look at the copy itself.
+  if (t.at("run_status") == "running" && fs::exists(tree.parent_path() / "copied")) {
+    const auto script = helper("isolated.sh");
+    require(!script.empty(), "orc is not fully installed, missing isolated.sh");
+    const auto snapshot = exec({"bash", script, "--snapshot"});
+    const auto now = snapshot.out.substr(0, snapshot.out.find('\n'));
+    require(!snapshot.code && is_commit(now), "cannot read the agent's private copy, its changes show when it ends: " + snapshot.error);
+    auto same = quiet;
+    same.insert(same.end(), {now, "--"});
+    if (!exec(same).code) {
+      std::cout << "No changes yet." << std::endl;
+      return 0;
+    }
+    return terminal({"git", "diff", "--no-ext-diff", t.at("base"), now, "--"});
+  }
   // Don't stage untracked files merely to make them visible during review.
   const auto extra = git(tree, {"ls-files", "--others", "--exclude-standard"});
   if (!extra.empty())
     std::cout << "Untracked (contents excluded from diff)\n" << extra << std::endl;
+  auto same = quiet;
+  same.push_back("--");
+  if (extra.empty() && !exec(same).code) {
+    std::cout << "No changes yet." << std::endl;
+    return 0;
+  }
   return terminal({"git", "diff", "--no-ext-diff", t.at("base"), "--"});
 }
 

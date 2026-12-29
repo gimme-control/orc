@@ -299,7 +299,8 @@ struct Attempt {
       file.close();
       require(bool(file), "cannot save arguments");
       Process start(tmux(label, {"new-session", "-d", "-s", label, "-x", "120", "-y", "40", exe,
-                                 "_pane", dir, ";", "set-option", "-w", "remain-on-exit", "on"}),
+                                 "_pane", dir, ";", "set-option", "-w", "remain-on-exit", "on",
+                                 ";", "set-option", "-s", "set-clipboard", "on"}), // so an agent can copy to your clipboard
                     tree, vars, dir / "tmux");
       require(start.wait() == 0, "tmux startup failed");
       session.label = label;
@@ -730,6 +731,55 @@ void deliver_kept(const Config &cfg, const std::vector<Row> &results, bool patie
     }
   }
 }
+// An archived chat needs no files, because its branch can bring them back. maintenance.py
+// decides if everything is saved, and removes them. If not, the chat says what is in the way.
+void tidy_archived(const Client &c, const fs::path &tool, std::map<string, Clock::time_point> &later) {
+  static const std::regex session("orc-([0-9]+)-[0-9]+-[0-9a-f]{20}");
+  const Args common{"rev-parse", "--path-format=absolute", "--git-common-dir"};
+  if (!fs::is_directory(home / "runs"))
+    return;
+  for (auto &run : fs::directory_iterator(home / "runs")) {
+    const string label = run.path().filename();
+    const auto tree = run.path() / "work";
+    std::smatch id;
+    if (quitting)
+      return;
+    if (!std::regex_match(label, id, session) || !fs::exists(tree / ".git") || Clock::now() < later[label])
+      continue;
+    later[label] = Clock::now() + 1h; // for what cannot be archived soon, or not removed
+    try {
+      if (git(tree, common) != git(".", common))
+        continue; // of another project
+      const auto task = c.ask("show", {{"id", id[1]}}).at(0);
+      if (task.at("session") != label || task.at("policy") != "chat")
+        continue;
+      if (task.at("status") != "completed" || task.at("run_status") == "running") {
+        later.erase(label);
+        continue;
+      }
+      const auto said = exec({"env", "ORC_BIN=" + exe.string(), "python3", tool, "--home", home, "clean", "--archived", label, "--apply"});
+      if (!fs::exists(tree)) {
+        later.erase(label);
+        fs::remove(run.path() / "kept");
+        std::cerr << "worker: chat " << id[1] << " is archived, removed its worktree\n";
+        continue;
+      }
+      std::cerr << "worker: chat " << id[1] << " is archived, but its worktree stays: " << said.out << said.error << std::flush;
+      const auto at = said.out.find(": has ");
+      if (at == string::npos)
+        continue; // such as a program that still uses it
+      const auto why = said.out.substr(at + 2, said.out.find('\n', at) - at - 2);
+      std::ifstream file(run.path() / "kept");
+      if (string before; std::getline(file, before) && before == why)
+        continue; // it is known
+      c.ask("send", {{"id", id[1]}, {"body", "The worktree of this archived chat stays, because it " + why + "\n" + tree.string()}});
+      std::ofstream(run.path() / "kept") << why;
+    } catch (const std::exception &e) {
+      later[label] = Clock::now() + 5min;
+      std::cerr << "worker: cannot tidy chat " << id[1] << ": " << e.what() << std::endl;
+    }
+  }
+}
 } // namespace
 void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue, bool empty) {
   // Repository hooks and signing prompts must not block a rescue commit.
@@ -862,6 +912,23 @@ void worker(Client c, Options o) {
   std::jthread delivery;
   if (auto results = kept_results(cfg); !results.empty())
     delivery = std::jthread([&cfg, results, patient = !once && !drain] { deliver_kept(cfg, results, patient); });
+  std::jthread tidying;
+  const int tidy = number(env("ORC_TIDY_SECONDS", "60"), 0);
+  const auto tool = helper("maintenance.py");
+  if (chats && tidy && !once && !drain && !tool.empty())
+    tidying = std::jthread([c, tool, tidy] {
+      std::map<string, Clock::time_point> later;
+      while (!quitting) {
+        for (auto next = Clock::now() + std::chrono::seconds(tidy); !quitting && Clock::now() < next;)
+          std::this_thread::sleep_for(100ms);
+        try {
+          if (!quitting)
+            tidy_archived(c, tool, later);
+        } catch (const std::exception &e) {
+          std::cerr << "worker: cannot look for archived chats: " << e.what() << std::endl;
+        }
+      }
+    });
   // This thread asks for work. Every job and chat runs on a thread of its own.
   std::atomic_int busy = 0;
   std::vector<std::future<void>> running;

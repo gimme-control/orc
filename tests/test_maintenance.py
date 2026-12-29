@@ -311,6 +311,32 @@ exec "$@"
         (self.root/"no-sudo").touch()
         self.assertIn("password is required", self.clean(ok=False))
 
+    def test_one_archived_chat(self):
+        self.fake("systemctl", "true\n")
+        tree, other = self.job("true"), self.job("true")
+        copy, theirs = self.copy(tree), self.copy(other)
+        branches = self.branches()
+        archived = lambda *more, ok=True: self.clean("--archived", tree.parent.name, *more, ok=ok)
+        self.assertTrue(archived() and tree.exists() and copy.exists())
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE tasks SET status='failed'")
+        (copy/"work/result").write_text("x")
+        self.assertIn("uncommitted work", archived("--apply"))
+        (copy/"work/result").unlink()
+        self.assertIn("not archived", archived("--apply"))
+        self.assertTrue(tree.exists())
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE tasks SET status='completed'")
+        self.git("update-ref", "-d", "refs/heads/orc/"+tree.parent.name)
+        self.assertIn("no branch", archived("--apply", ok=False))
+        self.assertTrue(tree.exists())
+        self.git("update-ref", "refs/heads/orc/"+tree.parent.name, "main")
+        archived("--apply")
+        self.assertFalse(tree.exists() or copy.exists())
+        self.assertTrue(other.exists() and theirs.exists())
+        self.assertEqual(self.branches(), branches)  # so that it can be opened again
+        self.clean("--archived", "../elsewhere", ok=False)
+
     def test_resolved_logs_are_archived(self):
         self.job("echo noise; touch new")
         gc = (sys.executable, TOOL, "gc")

@@ -1431,7 +1431,8 @@ const std::vector<Command> &commands() {
        "orc merge 12"},
       {"close", "Decide", "ID [TEXT]", "Finish with a job without merging it", "orc close ID [TEXT]",
        "The branch stays, and TEXT is saved with the job. Puts a failed or lost job away too.\n"
-       "Closing a chat ends its agent and saves its files.", "orc close 12 \"Solved differently\""},
+       "Closing a chat ends its agent, saves its files on the branch and then removes its worktree.\n"
+       "orc attach brings both back.", "orc close 12 \"Solved differently\""},
       {"block", "More", "ID TEXT", "Pause a running job with a note", "orc block ID TEXT",
        "Inside a job, orc block TEXT asks the human and waits for orc reply.",
        "orc block 12 \"Hold off on the database change\""},
