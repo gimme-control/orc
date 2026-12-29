@@ -281,9 +281,10 @@ def lock_run(run, stack):
         raise Keep("still in use")
 
 
-def clean(home, days, apply, binary, copies=False):
+def clean(home, days, apply, binary, copies=False, only=None):
     """Remove finished checkouts, merged branches and old private copies, or only
-    the copies. Every commit stays reachable from a branch."""
+    the copies. Every commit stays reachable from a branch. ONLY is the session of
+    an archived chat: just its files go, and the branch stays to open it again."""
     home = home.resolve()
     if (home/"runs").is_symlink():
         raise ValueError("refusing redirected runs directory")
@@ -302,7 +303,7 @@ def clean(home, days, apply, binary, copies=False):
             problems += not isinstance(e, Keep) or e.problem
             print("kept", show(what)+":", show(e))
 
-    for tree in sorted((home/"runs").glob("orc-*/work")):
+    for tree in sorted((home/"runs").glob(f"{only or 'orc-*'}/work")):
         if LABEL.fullmatch(tree.parent.name) and tree.resolve() == tree and tree.is_dir():
             try:
                 if not (tree/".git").is_file():
@@ -347,6 +348,8 @@ def clean(home, days, apply, binary, copies=False):
             print("kept everything, cannot list the agents' copies:", show(e))
             copies = True
     for label in filter(LABEL.fullmatch, names):
+        if only and label != only:
+            continue
         run = home/"runs"/label
         def copy_check():
             if run.is_dir():
@@ -363,6 +366,10 @@ def clean(home, days, apply, binary, copies=False):
         try:
             branches = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/orc/")
             tips = {ref.removeprefix("refs/heads/orc/"): tip for tip, ref in map(str.split, branches.splitlines()) if LABEL.fullmatch(ref.removeprefix("refs/heads/orc/"))}
+            if only:
+                if labels and only not in tips:
+                    raise Keep("has no branch to open it again from")
+                tips = {}
             refs = main_refs(repo) if tips else []
         except Keep as e:
             problems += 1
@@ -375,6 +382,8 @@ def clean(home, days, apply, binary, copies=False):
                 continue
             def tree_check():
                 why = check_final(state(repo, label), days)
+                if only and why != "completed":
+                    raise Keep("not archived")
                 lock_run(tree.parent, locks)
                 check_tree(tree)
                 return why+", commits stay on their branch", disk(tree)
@@ -479,6 +488,8 @@ def main():
     tidy.add_argument("--apply", action="store_true", help="remove them (default only lists)")
     tidy.add_argument("--copies", type=int, metavar="HOURS",
                       help="only look at the agents' private copies, last used this long ago (isolated.sh runs this)")
+    tidy.add_argument("--archived", metavar="SESSION", type=lambda s: LABEL.fullmatch(s) and s or p.error("not a session"),
+                      help="only the files of this archived chat, at once. Its branch stays (the worker runs this)")
     gc = sub.add_parser("gc")
     gc.add_argument("--days", type=int, default=30)
     gc.add_argument("--archive", type=Path, help="apply after writing this fresh backup")
@@ -492,6 +503,8 @@ def main():
     if args.op in ("clean", "gc") and args.days < 1:
         p.error("retention must be at least one day")
     if args.op == "clean":
+        if args.archived:
+            return clean(args.home, 0, args.apply, orc, only=args.archived)
         only = args.copies is not None
         return clean(args.home, args.copies/24 if only else args.days, args.apply, orc, only)
     if args.op == "daily":

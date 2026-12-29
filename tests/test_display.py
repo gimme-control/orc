@@ -392,7 +392,7 @@ class DisplayTest(unittest.TestCase):
     def test_json_is_unchanged(self):
         view = {"id", "project", "prompt", "status", "memo", "agent", "tags", "base", "created",
                 "policy", "submitted", "model", "parent", "run", "worker", "branch", "host", "session",
-                "interactive", "detail", "run_status", "auto", "turn", "topic", "turned"}
+                "interactive", "detail", "run_status", "auto", "worktree", "turn", "topic", "turned"}
         self.run_orc("run", HOSTILE)
         row = self.rows("log")[0]
         self.assertEqual(set(row), view)

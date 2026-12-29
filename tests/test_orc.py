@@ -2290,6 +2290,36 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
     def origin(self, *args):
         return self.git("--git-dir", str(self.home.parent / "origin.git"), *args)
 
+    def test_diff_reads_a_private_copy_while_the_agent_works(self):
+        self.fake_agents(True)
+        worker = self.start_job()
+        work = self.job_copy() / "work"
+        (work / "blob").write_bytes(bytes(range(256)))
+        index = (work / ".git/index").read_bytes()
+        objects = sorted((work / ".git/objects").rglob("*"))
+        code, said = self.on_terminal("workspace", 1, "diff")
+        self.assertEqual(code, 0, said)
+        self.assertIn("by job", said)  # a new file, with its contents
+        self.assertIn("blob differ", said)
+        self.assertEqual((work / ".git/index").read_bytes(), index)
+        self.assertEqual(sorted((work / ".git/objects").rglob("*")), objects)
+        for name in ("edited", "blob"):
+            (work / name).unlink()
+        code, said = self.on_terminal("workspace", 1, "diff")
+        self.assertEqual(code, 0, said)
+        self.assertIn("No changes yet.", said)
+        self.assertFalse(list((self.home / "runs").glob("*/snapshot.*")))
+        (work / ".git/HEAD").rename(work / ".git/HEAD.away")  # never an empty diff when it cannot look
+        code, said = self.on_terminal("workspace", 1, "diff")
+        (work / ".git/HEAD.away").rename(work / ".git/HEAD")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("No changes yet", said)
+        (work / "edited").write_text("by job\n")
+        self.assertIsNone(worker.poll())
+        self.go.touch()
+        self.assertEqual(self.ends()["status"], "review")
+        self.assertEqual(self.branch_file("edited"), "by job")
+
     def cleanup(self, hours=0):
         script = Path(__file__).resolve().parent.parent / "scripts/maintenance.py"
         return self.run_cmd("env", "ORC_BIN=" + Orc, PY, str(script), "--home", str(self.home), "clean",

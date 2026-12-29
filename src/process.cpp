@@ -157,6 +157,13 @@ void Process::pause(bool paused) {
   if (kill(-impl->pid, paused ? SIGSTOP : SIGCONT) && errno != ESRCH)
     fail(strerror(errno));
 }
+fs::path helper(const string &script) {
+  const auto root = exe.parent_path().parent_path();
+  for (auto dir : {"share/orc/scripts", "scripts"}) // installed, or built in its checkout
+    if (fs::exists(root / dir / script))
+      return root / dir / script;
+  return {};
+}
 int terminal(const Args &args) {
   return Process(args, fs::current_path(), {}, {}, true).wait();
 }

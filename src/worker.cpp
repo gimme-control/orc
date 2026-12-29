@@ -123,6 +123,7 @@ struct Attempt {
   const Config &cfg;
   Row job;
   const bool open; // in a terminal, for a person
+  const bool folder; // in the project folder itself. What happens to Git there is up to the agent
   Client lease;
   fs::path dir, tree, log;
   std::atomic_bool cancelled = false;
@@ -139,8 +140,8 @@ struct Attempt {
   Outcome state = Outcome::Failed;
   string detail;
   Attempt(const Config &c, Row row)
-      : cfg(c), job(std::move(row)), open(job["interactive"] == "1"), lease(c.client),
-        dir(home / "runs" / job.at("session")), tree(dir / "work"), log(dir / "output") {
+      : cfg(c), job(std::move(row)), open(job["interactive"] == "1"), folder(job["worktree"] == "0"), lease(c.client),
+        dir(home / "runs" / job.at("session")), tree(folder ? fs::current_path() : dir / "work"), log(dir / "output") {
     lease.token = job.at("token");
     lease.worker = c.claim.at("worker");
   }
@@ -266,7 +267,8 @@ struct Attempt {
                      {"ORC_MAIL", job["mail"]},
                      {"ORC_CONNECT", cfg.mailbox},
                      {"ORC_PROMPT", prompt()},
-                     {"ORC_RUN", job["run"]}};
+                     {"ORC_RUN", job["run"]},
+                     {"ORC_RUN_DIR", dir.string()}};
 
     string label = job["session"];
     struct Session {
@@ -299,7 +301,8 @@ struct Attempt {
       file.close();
       require(bool(file), "cannot save arguments");
       Process start(tmux(label, {"new-session", "-d", "-s", label, "-x", "120", "-y", "40", exe,
-                                 "_pane", dir, ";", "set-option", "-w", "remain-on-exit", "on"}),
+                                 "_pane", dir, ";", "set-option", "-w", "remain-on-exit", "on",
+                                 ";", "set-option", "-s", "set-clipboard", "on"}), // so an agent can copy to your clipboard
                     tree, vars, dir / "tmux");
       require(start.wait() == 0, "tmux startup failed");
       session.label = label;
@@ -431,12 +434,19 @@ struct Attempt {
     collected = true;
   }
   void execute() {
-    checkout();
+    if (folder) {
+      require(cfg.save.empty(), "agents of this worker only get private copies, so it has no project folder");
+      require(!exec({"git", "rev-parse", "--verify", "--quiet", "HEAD"}).code,
+              "the project folder is not on this machine, choose another one with --machine");
+      std::ofstream(dir / "folder") << tree.string() << '\n';
+    } else
+      checkout();
     auto g = [&](Args a) { return git(tree, a); };
     start = g({"rev-parse", "HEAD"});
     if (!ready(true))
       return;
-    absorb();
+    if (!folder)
+      absorb();
     auto args = cfg.cmd;
     for (auto &a : args)
       if (a == "{prompt}")
@@ -455,6 +465,10 @@ struct Attempt {
     }
     if (!ready())
       return;
+    if (folder) {
+      state = Outcome::Completed;
+      return;
+    }
     detail = "prepare commit";
     collect();
     // An agent that committed its work itself still gets its report into Git.
@@ -494,7 +508,7 @@ struct Attempt {
   // Commit what an unfinished job left behind. The program is already gone, so
   // this must work without its cooperation and despite a cancelled run.
   void preserve(const string &why) {
-    if (!fs::exists(tree / ".git"))
+    if (folder || !fs::exists(tree / ".git"))
       return;
     std::atomic_bool expired = false;
     std::jthread timer([&](std::stop_token token) {
@@ -572,7 +586,7 @@ struct Attempt {
       require(i < 300, "the files of this run are in use");
       std::this_thread::sleep_for(100ms);
     }
-    for (auto old : {"argv", "done", "hold", "paused", "ready", "result", "stop"})
+    for (auto old : {"argv", "done", "hold", "kept", "paused", "ready", "result", "stop"})
       fs::remove(dir / old);
     if (open && fs::exists(log)) // of the job that is opened, and already sent
       offset = fs::file_size(log);
@@ -730,6 +744,56 @@ void deliver_kept(const Config &cfg, const std::vector<Row> &results, bool patie
     }
   }
 }
+// An archived chat needs no files, because its branch can bring them back. maintenance.py
+// decides if everything is saved, and removes them. If not, the chat says what is in the way.
+void tidy_archived(const Client &c, const fs::path &tool, std::map<string, Clock::time_point> &later) {
+  static const std::regex session("orc-([0-9]+)-[0-9]+-[0-9a-f]{20}");
+  const Args common{"rev-parse", "--path-format=absolute", "--git-common-dir"};
+  if (!fs::is_directory(home / "runs"))
+    return;
+  for (auto &run : fs::directory_iterator(home / "runs")) {
+    const string label = run.path().filename();
+    const auto tree = run.path() / "work";
+    std::smatch id;
+    if (quitting)
+      return;
+    if (!std::regex_match(label, id, session) || !fs::exists(tree / ".git") || Clock::now() < later[label])
+      continue;
+    later[label] = Clock::now() + 1h; // for what cannot be archived soon, or not removed
+    std::error_code none;
+    if (const auto last = fs::last_write_time(run.path() / "kept", none); !none && fs::file_time_type::clock::now() - last < 1h)
+      continue; // a worker before this one looked already
+    try {
+      if (git(tree, common) != git(".", common))
+        continue; // of another project
+      const auto task = c.ask("show", {{"id", id[1]}}).at(0);
+      if (task.at("session") != label || task.at("policy") != "chat")
+        continue;
+      if (task.at("status") != "completed" || task.at("run_status") == "running") {
+        later.erase(label);
+        continue;
+      }
+      const auto said = exec({"env", "ORC_BIN=" + exe.string(), "python3", tool, "--home", home, "clean", "--archived", label, "--apply"});
+      if (!fs::exists(tree)) {
+        later.erase(label);
+        fs::remove(run.path() / "kept");
+        std::cerr << "worker: chat " << id[1] << " is archived, removed its worktree\n";
+        continue;
+      }
+      std::cerr << "worker: chat " << id[1] << " is archived, but its worktree stays: " << said.out << said.error << std::flush;
+      string before, why;
+      std::getline(std::ifstream(run.path() / "kept"), before);
+      if (const auto at = said.out.find(": has "); at != string::npos) // else such as a program that still uses it
+        why = said.out.substr(at + 2, said.out.find('\n', at) - at - 2);
+      if (!why.empty() && why != before)
+        c.ask("send", {{"id", id[1]}, {"body", "The worktree of this archived chat stays, because it " + why + "\n" + tree.string()}});
+      std::ofstream(run.path() / "kept") << (why.empty() ? before : why) << '\n';
+    } catch (const std::exception &e) {
+      later[label] = Clock::now() + 5min;
+      std::cerr << "worker: cannot tidy chat " << id[1] << ": " << e.what() << std::endl;
+    }
+  }
+}
 } // namespace
 void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue, bool empty) {
   // Repository hooks and signing prompts must not block a rescue commit.
@@ -862,6 +926,23 @@ void worker(Client c, Options o) {
   std::jthread delivery;
   if (auto results = kept_results(cfg); !results.empty())
     delivery = std::jthread([&cfg, results, patient = !once && !drain] { deliver_kept(cfg, results, patient); });
+  std::jthread tidying;
+  const int tidy = number(env("ORC_TIDY_SECONDS", "60"), 0);
+  const auto tool = helper("maintenance.py");
+  if (chats && tidy && !once && !drain && !tool.empty())
+    tidying = std::jthread([c, tool, tidy] {
+      std::map<string, Clock::time_point> later;
+      while (!quitting) {
+        for (auto next = Clock::now() + std::chrono::seconds(tidy); !quitting && Clock::now() < next;)
+          std::this_thread::sleep_for(100ms);
+        try {
+          if (!quitting)
+            tidy_archived(c, tool, later);
+        } catch (const std::exception &e) {
+          std::cerr << "worker: cannot look for archived chats: " << e.what() << std::endl;
+        }
+      }
+    });
   // This thread asks for work. Every job and chat runs on a thread of its own.
   std::atomic_int busy = 0;
   std::vector<std::future<void>> running;
@@ -911,6 +992,10 @@ void worker(Client c, Options o) {
       std::this_thread::sleep_for(100ms);
   }
   running.clear(); // waits for them
+  if (chats && tidy && drain && !quitting && !tool.empty()) { // on a server a timer starts it every minute
+    std::map<string, Clock::time_point> later;
+    tidy_archived(c, tool, later);
+  }
   if (delivery.joinable())
     delivery.join();
   require(!errors, "worker request failed");

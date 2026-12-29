@@ -45,6 +45,8 @@ orc attach 42               # open it again, or take over a job
 orc close 42                # finish with it
 ```
 
+* An agent can copy to your clipboard if your terminal allows it (OSC 52), and so can anything else that runs in the chat.
+* `orc chat --no-worktree` works in your project folder itself. There is no branch and nothing to merge, and what happens to Git there is up to you and the agent. `orc workspace ID` shows what changed since it started. The server only has worktrees, so this runs on your computer, which needs a worker (`orc init --here`).
 * Ctrl-b then d leaves the agent running. `orc watch ID` only looks.
 * When you leave the agent itself, its changes are saved to the `orc/*` branch and the chat is `idle`. `attach` goes on with the same conversation and the same files.
 * An agent nobody talks to ends after an hour and is saved the same way. A chat takes no slot, has no deadline and never merges by itself. If its machine restarts, open it again.
@@ -69,6 +71,7 @@ workers before handing off.
 `orc workspace ID` shows the difference from the base, including tracked work
 in progress. Untracked files are listed separately. `orc workspace ID path`
 prints the worktree path on the worker. Both require the existing checkout.
+While an agent works on a private copy, the diff reads that copy, new files included.
 Edits you make in a worktree after the worker stops need to be committed before
 handoff or merge. Orc checks local worktrees for unsaved changes. Check remote
 worktrees on the worker, and push any later commits to the job branch before
@@ -283,7 +286,14 @@ to the specific project's state directory before maintenance. For example, on
 the server a project uses `~/.local/state/orc-projects/my-app/state`. Your computer has
 its own files. Its local database does not contain the remote queue.
 
-Finished checkouts take the most space. `clean` lists the ones that can go, on any
+A chat that you close, or archive in Orcspace, loses its worktree about a minute later.
+The worker on its machine removes it with `clean --archived SESSION`, merged or not.
+The branch and the conversation stay, and `orc attach` makes the worktree again.
+Caches such as `node_modules` have to be installed again. The worktree stays if it has
+uncommitted files, ignored files that are not caches (such as `.env`), or commits on no branch.
+`orc show ID` then says why. `ORC_TIDY_SECONDS=0` in the worker's environment turns this off.
+
+Other finished checkouts take the most space. `clean` lists the ones that can go, on any
 machine, and removes them with `--apply`.
 
 ```bash

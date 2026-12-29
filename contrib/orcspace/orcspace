@@ -194,8 +194,9 @@ class Box:
         self.text, self.at, self.room = "", 0, 80
         self.about = ""  # what an answer is about
         self.done = lambda: None  # called when you are through with it
-        self.field = "text"  # or who, model, auto, project: what the keys change
+        self.field = "text"  # or who, model, auto, folder, project: what the keys change
         self.auto = False  # the agent does not stop for approvals
+        self.folder = False  # it works in the project folder, without a worktree
         self.source = None  # the chat that a new agent goes on with
 
     def edit(self, c):
@@ -297,7 +298,7 @@ def start():
     """Run orcspace in a tmux of its own, which is gone when you quit or close the terminal."""
     signal.signal(signal.SIGHUP, lambda *_: None)  # tmux ends by itself then, and we still clean up
     with tempfile.TemporaryDirectory(prefix="orcspace-") as tmp:
-        setup = """start-server ; set -g prefix None ; set -g status off ; set -g destroy-unattached on ; set -s escape-time 0
+        setup = """start-server ; set -s set-clipboard on ; set -g prefix None ; set -g status off ; set -g destroy-unattached on ; set -s escape-time 0
                    set -g default-shell /bin/sh ; set -g pane-active-border-style dim ; set -g default-terminal tmux-256color ; set -as terminal-features ,*:RGB
                    set -g pane-border-format " #[nodim,bold]#{@title}#[nobold,dim]#[align=right] #[nodim,fg=yellow]#{@mail}#[default,dim]ctrl-q back "
                    bind -n C-] select-pane -t :.+ ; bind -n C-q select-window -t :0 """
@@ -319,6 +320,7 @@ KEYS = [("n", "new chat"), ("enter", "open it and talk to its agent"), ("ctrl-q"
         ("e", "archive. Enter in the archive brings a chat back"), ("tab", "the archive, and back"),
         ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
 APPROVALS = ["asks before risky steps", "keeps going without asking"]
+PLACES = ["own worktree", "your project folder"]
 ENTER = "\r", curses.KEY_ENTER
 ERASE = "\x7f", "\b", curses.KEY_BACKSPACE
 OPENING = "Opening..."
@@ -356,6 +358,8 @@ class App:
         self.gone = {}  # when you left each chat
         self.diffs = {}  # their panes, by chat
         self.windows = {}  # the chats that are open behind the list
+        self.peek = None  # or a window that only watches the selected chat, for the preview
+        self.rest = None, 0, 0  # a chat whose watching ended, when, and the last key before that
         self.known = cache.get("chats", {})  # of each chat its name, and what was last on its screen
         self.box, self.sending = None, set()  # what you are writing, and the drafts on their way
         self.message, self.ask, self.busy, self.help = "", None, "", False
@@ -661,7 +665,7 @@ class App:
 
     def session_info(self, j, room):
         worker = j.get("worker") or next((tag[1:] for tag in j.get("tags", "").split(",") if tag.startswith("@")), "pending")
-        info = [j.get("agent") or "default", j.get("model") or "default model", worker, j.get("branch")]
+        info = [j.get("agent") or "default", j.get("model") or "default model", worker, "project folder" if j.get("worktree") == "0" else j.get("branch")]
         if j.get("auto") == "1":
             info.insert(3, "keeps going")
         if j.get("parent"):
@@ -677,8 +681,9 @@ class App:
         self.bar(w, f"{j['project']}  {j['id']}", self.state(j))
         if talks(j) and j["status"] not in NEEDS and (text := self.known.get("/".join(self.key(j)), {}).get("text")):
             text = "\n".join(text).rstrip().split("\n")
+            live = self.key(j) in self.windows or self.peek and self.peek["key"] == self.key(j) and self.peek["live"]
             for y, line in enumerate(text[-max(room, 1):], 2):
-                self.put(y, margin, clean(line), 0 if self.key(j) in self.windows else self.dim)
+                self.put(y, margin, clean(line), 0 if live else self.dim)
         else:
             if not self.paper or self.paper[0] != (self.sel, w):
                 self.paper = (self.sel, w), list(self.page(j, min(w - 2*margin, 100)))
@@ -749,8 +754,8 @@ class App:
             return go
         status, chat = job["status"], kind(job) == "chat"
         can = ["enter " + ("answer" if status == "blocked" else "talk" if talks(job) or self.reading else "read")]
-        if job.get("branch"):
-            can += ["d diff", "s switch"] + ["m merge"]*(chat or status == "review")
+        if job.get("run"):
+            can += ["d diff", "s switch"] + ["m merge"]*bool(job.get("branch") and (chat or status == "review"))
         if not self.archive:
             can.append("e archive" if chat else "e stop" if status in BUSY else "e close")
         return can + ["? keys", "q back"] if self.reading else can + go
@@ -826,12 +831,13 @@ class App:
             yield "model", self.box.pick[2] or "usual model", 0 if self.box.pick[2] else self.dim
             yield "auto", APPROVALS[self.box.auto], self.yellow if self.box.auto else self.dim
             yield "project", self.box.project, 0
+            yield "folder", PLACES[self.box.folder], self.yellow if self.box.folder else self.dim
 
     # The conversation with an agent, in a window that stays open when you come back
 
     def diff(self, job):
         """What it changed so far. A chat can stay visible beside it."""
-        if not job.get("branch"):
+        if not job.get("run"):
             self.message = "No checkout yet. Wait for the worker to start."
             return
         key = self.key(job)
@@ -842,7 +848,7 @@ class App:
         if talks(job) and job.get("run_status") == "running" and key not in self.windows and self.scr.getmaxyx()[1] >= 90:
             self.attach(job)
         chat = self.windows.get(key)
-        command = ["diff", job["id"]] if not chat and job["status"] == "review" else ["workspace", job["id"], "diff"]
+        command = ["diff", job["id"]] if not chat and job["status"] in ("review", "completed") and job.get("branch") else ["workspace", job["id"], "diff"]
         # A short diff otherwise disappears as soon as Git exits.
         cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
         args = ("-P", "-F", "#{pane_id}", "-c", self.projects[job["project"]], cmd)
@@ -865,6 +871,7 @@ class App:
     def attach(self, job, *flags):
         key, project, command = self.key(job), job["project"], [ORC, "attach", job["id"], "--project", job["project"], *flags]
         self.gone[key] = time.time()  # look() goes on with this while you are there
+        self.unwatch()  # the window you talk in shows the same
         if flags and (old := self.windows.pop(key, None)):  # its agent ended
             tmux("kill-window", "-t", old["id"])
         if key in self.windows and not tmux(*self.full(self.windows[key]), ";", "select-pane", "-t", self.windows[key]["pane"]).returncode:
@@ -900,9 +907,60 @@ class App:
         else:
             self.confirm(f"Talk to the agent of {self.name(job)}?", lambda: self.attach(job))
 
+    def watch(self):
+        """Keep the preview of the selected chat live, also when you did not open it. Watching starts no agent and sends no keys."""
+        job, now = self.job(), time.time()
+        key = self.key(job) if job else None
+        if self.peek and self.peek["key"] != key:
+            self.unwatch()
+        if (self.peek or not self.wide or not job or not talks(job) or job.get("run_status") != "running"
+                or key in self.windows or now - self.pressed < .4):
+            return
+        ended, when, pressed = self.rest
+        if ended == key and (now - when < 2*EVERY if pressed is None else pressed == self.pressed):
+            return
+        p = tmux("new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-c", self.projects[key[0]],
+                 shlex.join([ORC, "watch", key[1], "--project", key[0]]))
+        if not p.returncode:
+            window, pane = p.stdout.strip().split()
+            self.peek = dict(key=key, id=window, pane=pane, size="", text=[], here=now, live=False)
+
+    def unwatch(self):
+        if self.peek:
+            tmux("kill-window", "-t", self.peek["id"])
+            self.peek = None
+
+    def look_peek(self):
+        """What the watched chat shows now."""
+        chat, now = self.peek, time.time()
+        p = tmux("display", "-p", "-t", chat["pane"], "#{alternate_on} #{client_width} #{client_height}", ";", "capture-pane", "-p", "-t", chat["pane"])
+        if p.returncode:  # it ended, or orc could not reach it
+            self.peek, self.rest = None, (chat["key"], now, None)
+            return
+        state, *text = p.stdout.split("\n")
+        live, *size = state.split(" ")
+        text = [line.rstrip() for line in text[:-2]]
+        self.fit_window(chat, size)
+        if live == "1" and any(text):  # before that it shows how it connects
+            chat["live"] = True
+            self.known.setdefault("/".join(chat["key"]), {"name": ""})["text"] = text
+        if text != chat["text"]:
+            chat.update(text=text, here=now)
+        elif now - max(chat["here"], self.pressed) > AWAY:  # a watched agent counts as visited, so let it go
+            self.unwatch()
+            self.rest = chat["key"], now, self.pressed
+
+    @staticmethod
+    def fit_window(chat, size):
+        if size != chat["size"] and all(size):
+            chat["size"] = size  # one line more than the screen has, which hides the bar of the session's own tmux
+            tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
+
     def look(self):
         """Keep the open chats at the size where they are seen, and remember what they show."""
         self.looked = now = time.time()
+        if self.peek:
+            self.look_peek()
         for key, chat in list(self.windows.items()):
             p = tmux("display", "-p", "-t", chat["pane"], "#{window_active} #{window_panes} #{client_width} #{client_height}",
                      ";", "capture-pane", "-p", "-t", chat["pane"])
@@ -913,6 +971,7 @@ class App:
             state, *text = p.stdout.split("\n")
             here, panes, *size = state.split(" ")
             text = [line.rstrip() for line in text[:-2]]  # the last line is the bar of the session's own tmux
+<<<<<<< HEAD
             if all(size) and int(size[0]) >= WIDE and here != "1" and panes == "1":
                 # As wide as the preview, so the agent itself fits its boxes and tables to it
                 _, room, margin = beside(int(size[0]))
@@ -920,6 +979,9 @@ class App:
             if size != chat["size"] and all(size):
                 chat["size"] = size  # one line more than the screen has, which hides that bar
                 tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
+=======
+            self.fit_window(chat, size)
+>>>>>>> 4867c06b7ff1c264470863d05d537eb16f61f113
             if any(text):
                 known = self.known.setdefault("/".join(key), {"name": ""})
                 known.update(text=text, name=known["name"] or said_first(text))
@@ -991,7 +1053,7 @@ class App:
 
     def merge(self, job):
         repo, what, chat = self.projects[job["project"]], self.name(job), kind(job) == "chat"
-        if not chat and job["status"] != "review":
+        if not (job.get("branch") if chat else job["status"] == "review"):
             self.message = f"There is nothing to merge in {what}."
             return
         into = clean(git(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "a detached HEAD")
@@ -1044,6 +1106,8 @@ class App:
     def where(self, project):
         """Where something new can go, as (agent, machine, online): the server first, and what is off last."""
         workers = sorted(self.workers.get(project, []), key=lambda w: w["state"] != "on-demand")
+        if self.box and self.box.folder:  # the server has no project folder
+            workers = [w for w in workers if w["state"] != "on-demand"]
         found = [(agent, w["name"], w["liveness"] == "online" or w["state"] == "on-demand") for w in workers for agent in w["agent"].split(",")]
         return sorted(found, key=lambda place: not place[2])
 
@@ -1064,6 +1128,8 @@ class App:
             return names, names.index(box.project)
         if box.field == "auto":
             return APPROVALS, int(box.auto)
+        if box.field == "folder":
+            return PLACES, int(box.folder)
         if box.field == "who":
             found = self.where(box.project)
             return [f"{agent} on {machine}" + ", offline"*(not online) for agent, machine, online in found], found.index(self.chosen()) if found else 0
@@ -1084,6 +1150,8 @@ class App:
             self.compose(box)
         elif box.field == "auto":
             box.auto = bool(to)
+        elif box.field == "folder":
+            box.folder = bool(to)
         elif box.field == "model":
             box.pick[2] = names[to] if to else ""
         elif names:
@@ -1116,6 +1184,7 @@ class App:
             fields.extend(("who", "model", "auto"))
             if not box.source and len(self.projects) > 1:
                 fields.append("project")
+            fields.append("folder")
         step = {curses.KEY_UP: -1, curses.KEY_LEFT: -1, curses.KEY_DOWN: 1, curses.KEY_RIGHT: 1}.get(c)
         if c in ("\x1b", "\x03"):
             self.keep()
@@ -1187,7 +1256,7 @@ class App:
         """Go on with another agent or model, from the work that is saved."""
         if job["status"] == "lost":
             self.message = "Its machine does not answer. Check it before you switch agents."
-        elif not job.get("branch"):
+        elif not job.get("run"):
             self.message = "It has not started yet."
         else:
             self.new(job)
@@ -1201,9 +1270,9 @@ class App:
             if old := next((k for k in (f"new/job/{project}", "new", "new-job") if k in self.drafts), None):
                 self.drafts[key] = {"text": self.drafts.pop(old).get("text", "")}
                 save("drafts.json", self.drafts)
-        box = Box(key, "New chat", "open", "What do you want to do? It starts from your last commit.", self.begin, project, self.picks["new"])
+        box = Box(key, "New chat", "open", "What do you want to do?", self.begin, project, self.picks["new"])
         if source:
-            box.source, box.auto = source, source.get("auto") == "1"
+            box.source, box.auto, box.folder = source, source.get("auto") == "1", source.get("worktree") == "0"
             box.pick = [source.get("agent", ""), source.get("worker", ""), source.get("model", "")]
             box.name = "Switch " + self.name(source)
             box.hint = "What next? The work and your first message carry over, the conversation does not."
@@ -1211,11 +1280,12 @@ class App:
 
     def begin(self, text):
         box, project = self.box, self.box.project
-        source, auto = box.source, box.auto
+        source, auto, folder = box.source, box.auto, box.folder
         parent = source["id"] if source else ""
         repo, place = self.projects[project], self.chosen()
         if project in self.workers and not (place and place[2]):
-            self.message = f"{place[1]} is offline." if place else "No machine is connected. Run orc init in this project."
+            self.message = f"{place[1]} is offline." if place else (
+                "No worker runs in your project folder. Run orc init --here in it." if folder else "No machine is connected. Run orc init in this project.")
             return
         agent, machine, model = *(place or ("", ""))[:2], box.pick[2]
         commit = git(repo, "rev-parse", "HEAD").stdout.strip()  # another commit makes it another request
@@ -1226,14 +1296,14 @@ class App:
             args += ["--from", parent] if parent else []
             for flag, value in (("--agent", agent), ("--machine", machine), ("--model", model)):
                 args += [flag, value] if value else []
-            return rows(repo, *args, *["--auto"]*auto, *(["--", text] if text else []))[0]["id"]
+            return rows(repo, *args, *["--auto"]*auto, *["--no-worktree"]*folder, *(["--", text] if text else []))[0]["id"]
         def started(number):
-            self.add(project, number, prompt=text, agent=agent, model=model, parent=parent, policy="chat", auto=str(int(auto)))
+            self.add(project, number, prompt=text, agent=agent, model=model, parent=parent, policy="chat", auto=str(int(auto)), worktree=str(int(not folder)))
             self.picks["models"][agent] = model
             self.remember()
             self.show((project, number))
             self.attach(self.job())
-        self.send(OPENING, ["chat", project, agent, machine, model, auto, commit, parent], work, started)
+        self.send(OPENING, ["chat", project, agent, machine, model, auto, folder, commit, parent], work, started)
 
     def answer(self, job):
         """Its agent asked with orc block, and is paused until you answer."""
@@ -1346,6 +1416,7 @@ class App:
             if now - self.looked >= .25:
                 self.look()
             self.settle()
+            self.watch()
             self.draw()
             ready, _, _ = select.select([0, self.wake_r], [], [], .1 if now - self.pressed < .4 else .3)
             if self.wake_r in ready:

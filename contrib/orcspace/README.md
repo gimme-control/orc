@@ -20,7 +20,7 @@ With the default location it can read previous Orcmail state without modifying i
 ## Everything is a chat
 
 Press **n**, type your message and press Enter. Tab goes to the agent and machine,
-the model, approvals, then the project if you have several. Type a custom model
+the model, approvals, the project if you have several, then its own worktree or your project folder. Type a custom model
 or use the arrows. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves a
 draft for that project. **Ctrl-q** returns to the list and leaves the agent running.
 
@@ -48,15 +48,24 @@ Claude Code and Codex tell whose turn it is through the title of their terminal.
 See [agents/claude](../../scripts/agents/claude) to add this for another agent.
 The title also names the chat, unless you set one with `orc title`.
 
+Archiving also removes the chat's worktree, once everything is saved on its branch.
+Opening the chat again brings it back.
+
 If a merge conflicts, Orcspace offers to hand it to the same chat. Your commit is
 merged into its branch, its agent sorts the files out, and you merge again.
 
 Jobs from `orc run` are in the same list. Enter shows the report, and Enter again
 talks to the agent. A job that changed nothing goes straight to the archive.
 
+<<<<<<< HEAD
 At 105 columns the list and preview appear together. An open chat behind the list
 is as wide as the preview, so its agent fits boxes and tables to it, and gets the
 full screen back when you enter it. In a live chat at 90 columns
+=======
+At 105 columns the list and preview appear together. The preview of the selected
+chat is live while its agent runs, also when you have not opened it. It only watches,
+and lets go after 10 minutes without a change or a key. In a live chat at 90 columns
+>>>>>>> 4867c06b7ff1c264470863d05d537eb16f61f113
 or wider, its diff opens beside it. **Ctrl-]** changes panes.
 See [handoffs](../../docs/operations.md#handoffs-and-the-diff)
 for remote routing and what carries across to another agent.

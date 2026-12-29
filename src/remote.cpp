@@ -23,7 +23,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   require(!t.at("session").empty(), "no worktree yet");
   const auto label = project_name(t.at("session"));
   require(env("ORC_WORKSPACE_SESSION", label) == label, "worker session mismatch");
-  require(label.starts_with("orc-" + id + "-") && t.at("branch") == "orc/" + label && is_commit(t.at("base")),
+  require(label.starts_with("orc-" + id + "-") && (t.at("branch").empty() || t.at("branch") == "orc/" + label) && is_commit(t.at("base")),
           "invalid worktree identity");
   require(tool == "path" || tool == "diff", "choose diff or path");
   const auto alias = env("ORC_ATTACH"), prefix = t.at("worker") + "=";
@@ -43,20 +43,46 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
       command.push_back("--json");
     return terminal(command);
   }
-  const auto tree = home / "runs" / label / "work";
-  require(!fs::is_symlink(tree) && fs::is_regular_file(tree / ".git"),
+  auto tree = home / "runs" / label / "work";
+  const bool folder = t.at("branch").empty(); // a chat without a worktree, see Attempt
+  if (string path; folder && std::getline(std::ifstream(home / "runs" / label / "folder"), path))
+    tree = path;
+  require(!fs::is_symlink(tree) && (folder ? fs::exists(tree / ".git") : fs::is_regular_file(tree / ".git")),
           "worktree unavailable on this machine, check orc show " + id + " or set ORC_ATTACH");
-  require(git(tree, {"symbolic-ref", "HEAD"}) == "refs/heads/" + t.at("branch"), "worktree branch changed");
+  require(folder || git(tree, {"symbolic-ref", "HEAD"}) == "refs/heads/" + t.at("branch"), "worktree branch changed");
   if (tool == "path") {
     std::cout << (machine ? json(Rows{{{"path", tree.string()}, {"worker", t.at("worker")}}}) : tree.string()) << '\n';
     return 0;
   }
   unsetenv("ORC_WORKSPACE_SESSION");
   fs::current_path(tree);
+  const Args quiet{"git", "diff", "--no-ext-diff", "--quiet", t.at("base")};
+  // isolated.sh leaves this file when its agent works on a private copy. That is saved to this
+  // worktree when the agent ends, so until then look at the copy itself.
+  if (t.at("run_status") == "running" && fs::exists(tree.parent_path() / "copied")) {
+    const auto script = helper("isolated.sh");
+    require(!script.empty(), "orc is not fully installed, missing isolated.sh");
+    const auto snapshot = exec({"bash", script, "--snapshot"});
+    const auto now = snapshot.out.substr(0, snapshot.out.find('\n'));
+    require(!snapshot.code && is_commit(now), "cannot read the agent's private copy, its changes show when it ends: " + snapshot.error);
+    auto same = quiet;
+    same.insert(same.end(), {now, "--"});
+    if (!exec(same).code) {
+      std::cout << "No changes yet." << std::endl;
+      return 0;
+    }
+    return terminal({"git", "diff", "--no-ext-diff", t.at("base"), now, "--"});
+  }
   // Don't stage untracked files merely to make them visible during review.
   const auto extra = git(tree, {"ls-files", "--others", "--exclude-standard"});
   if (!extra.empty())
     std::cout << "Untracked (contents excluded from diff)\n" << extra << std::endl;
+  auto same = quiet;
+  same.push_back("--");
+  if (extra.empty() && !exec(same).code) {
+    std::cout << "No changes yet." << std::endl;
+    return 0;
+  }
   return terminal({"git", "diff", "--no-ext-diff", t.at("base"), "--"});
 }
 
@@ -101,7 +127,7 @@ int join(const Client &c, const Row &t, bool watch) {
     now = c.ask("show", {{"id", id}}).at(0);
   }
   std::cout << (now.at("policy") == "chat" ? "Chat " : "Job ") << id << " is " << now.at("status")
-            << ". Its files are saved on " << now.at("branch") << ".\n";
+            << (now.at("branch").empty() ? "." : ". Its files are saved on " + now.at("branch") + ".") << '\n';
   return now.at("status") == "failed";
 }
 

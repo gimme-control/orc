@@ -5,7 +5,7 @@
 # Without one the agent runs as you, with its usual settings.
 set -euo pipefail
 source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/common.sh"
-out=$(dirname "$PWD")
+out=${ORC_RUN_DIR:-$(dirname "$PWD")} # a chat can also be in the project folder itself
 isolated=$# prompt=$ORC_PROMPT model=() session=
 if [[ -n ${ORC_MODEL:-} ]]; then model=(--model "$ORC_MODEL"); fi
 if [[ -s $out/session ]]; then session=$(<"$out/session"); fi

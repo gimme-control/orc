@@ -140,6 +140,84 @@ open('answer', 'w').write(input())
                                        env=self.env, cwd=self.repo)
         self.addCleanup(lambda: (self.worker.terminate(), self.worker.wait(20)))
 
+    def test_archiving_removes_the_worktree_and_opening_brings_it_back(self):
+        self.env["ORC_TIDY_SECONDS"] = "1"
+        self.env["ORC_AGENT_HOME"] = str(self.home.parent / "agent")  # not the one of this machine
+        (self.repo / ".gitignore").write_text(".env\nnode_modules/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore")
+        for name in ("first", "second"):
+            self.orc("chat", "--agent", "claude", name)
+        self.worker_for('[[ -e made ]] || { echo work > made; mkdir node_modules; echo x > node_modules/x; }\n'
+                        'if [[ "$*" == *second* ]]; then echo secret > .env; fi\ntouch ready.tmp; rm ready.tmp; read -r')
+        trees = []
+        for n in (1, 2):
+            self.until(lambda: self.show(n)["run_status"] == "running")
+            trees.append(self.home / "runs" / self.show(n)["session"] / "work")
+            self.until(lambda: (trees[-1] / "node_modules/x").exists())
+        self.press("Enter", id=1)
+        self.until(lambda: self.show(1)["status"] == "idle")
+        time.sleep(3)
+        self.assertTrue(trees[0].exists())  # it is still open
+        branch = self.show(1)["branch"]
+        self.orc("close", 1)
+        self.until(lambda: not trees[0].exists())
+        self.assertEqual(self.git("show", branch + ":made"), "work")  # not merged, and still there
+        self.assertTrue((trees[1] / ".env").exists())
+        self.orc("close", 2)  # its agent still runs, and is ended first
+        said = lambda: self.run_cmd(Orc, "show", "2")
+        self.until(lambda: ".env" in said())
+        time.sleep(2.5)
+        self.assertEqual(said().count("The worktree of this archived chat stays"), 1)
+        self.assertEqual((trees[1] / ".env").read_text(), "secret\n")
+        self.attach()
+        self.until(lambda: (trees[0] / "made").exists())
+        self.assertEqual(self.show(1)["branch"], branch)
+        time.sleep(2.5)
+        self.assertTrue(trees[0].exists())
+
+    def test_chats_in_the_project_folder(self):
+        for name in ("one", "two"):  # as many as you like
+            self.orc("chat", "--no-worktree", "--agent", "claude", name)
+        self.worker_for('for name; do :; done; echo work > "$name"; echo more >> README; read -r; git add "$name"; git commit -qm "By $name"; read -r')
+        (self.repo / "mine").write_text("not committed")
+        for n, name in ((1, "one"), (2, "two")):
+            self.until(lambda: (self.repo / name).exists() and self.show(n)["run_status"] == "running")
+            self.assertEqual((self.show(n)["branch"], self.show(n)["worktree"]), ("", "0"))
+            self.assertFalse((self.home / "runs" / self.show(n)["session"] / "work").exists())
+        self.assertEqual(self.orc("workspace", 1, "path")[0]["path"], str(self.repo.resolve()))
+        self.assertIn("mine", self.run_cmd(Orc, "workspace", "1", "diff"))
+        self.press("Enter", id=1)
+        self.until(lambda: "By one" in self.git("log", "--format=%s"))
+        before = self.git("status", "--porcelain"), self.git("rev-parse", "HEAD")
+        self.press("Enter", id=1)
+        self.until(lambda: self.show(1)["status"] == "idle")
+        self.orc("stop", 2)
+        self.until(lambda: self.show(2)["status"] == "idle")
+        self.assertEqual((self.git("status", "--porcelain"), self.git("rev-parse", "HEAD")), before)  # orc itself did nothing
+        self.assertEqual(self.git("for-each-ref", "refs/heads/orc"), "")
+        self.run_cmd(Orc, "merge", "1", ok=False)
+        self.attach()
+        self.assertEqual(self.show(1)["run_status"], "running")
+        self.orc("close", 1)
+        self.until(lambda: self.show(1)["run_status"] != "running")
+        self.assertTrue((self.repo / "one").exists())
+        self.orc("chat", "--from", 2, "--agent", "claude", "go on")
+        self.assertEqual(self.show(3)["parent"], "2")
+
+    def test_a_worker_that_does_not_stay_also_tidies(self):
+        self.env["ORC_AGENT_HOME"] = str(self.home.parent / "agent")
+        self.orc("chat", "--agent", "claude")
+        drain = lambda: self.run_cmd(Orc, "worker", "--name", "node", "--chats", "--drain", "--agent", "claude", "--", "bash", "-c", "echo x > made")
+        self.env.pop("TMUX", None)
+        drain()
+        tree = self.home / "runs" / self.show()["session"] / "work"
+        self.assertTrue(tree.exists())
+        self.orc("close", 1)
+        drain()
+        self.assertFalse(tree.exists())
+        self.assertEqual(self.git("show", self.show()["branch"] + ":made"), "x")
+
     def press(self, *keys, id=1):
         session = self.show(id)["session"]
         self.until(lambda: (self.home / "runs" / session / "ready").exists())
