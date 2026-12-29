@@ -57,12 +57,12 @@ int diff(const Client &c, const Row &t, bool stat) {
     std::cerr << "Job " << t.at("id") << " is still working. This shows only what it has committed.\n";
   const auto &base = t.at("base");
   require(is_commit(base), "invalid base");
-  Args cmd{"git", "diff"};
+  Args cmd;
   if (stat)
     cmd.push_back("--stat");
   cmd.push_back(base + "..." + candidate);
   cmd.push_back("--");
-  return terminal(cmd);
+  return show_diff(cmd);
 }
 
 // Merges into the branch that is checked out here. It works or changes nothing.

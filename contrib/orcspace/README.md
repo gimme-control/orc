@@ -19,20 +19,21 @@ With the default location it can read previous Orcmail state without modifying i
 
 ## Everything is a chat
 
-Press **n**, type your message and press Enter. Tab goes to the agent and machine,
-the model, approvals, the project if you have several, then its own worktree or your project folder. Type a custom model
-or use the arrows. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves a
-draft for that project. **Ctrl-q** returns to the list and leaves the agent running.
+Press **n**, type your message and press Enter. The line above your text says which
+agent gets it, on which machine, and whether it works in its own worktree. **Tab**
+changes that: Up and Down pick the agent and machine, Left and Right the folder.
+With several projects a new chat goes to the one you had selected, and Ctrl-p in
+that list picks the next. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves
+a draft for that project. **Ctrl-q** returns to the list and leaves the agent running.
 
-An agent asks before risky steps unless you choose "keeps going without asking".
-That is chosen again for each chat.
+Choose the model and approvals in the agent itself. It starts with its own settings.
 
 | Key | Action |
 | --- | --- |
 | n | New chat |
 | j / k, Enter | Select, then open it and talk to its agent |
 | d | What it changed |
-| s | Go on with another agent or model |
+| s | Go on with another agent |
 | m | Merge into your current branch |
 | e | Archive. Enter in the archive brings a chat back |
 | Tab, ?, q | The archive, all keys, back or quit |

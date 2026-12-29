@@ -162,6 +162,26 @@ esac''')
         self.assertEqual((self.server/"builds").read_text(), "built\nbuilt\n")
         self.orc("init")
 
+    def test_login_installs_delta_on_both_machines(self):
+        self.install(self.server)
+        self.assertIn("needs curl", self.orc("login", SERVER))  # and it still logs in
+        for home in (self.laptop, self.server):
+            self.fake(home, "curl", 'while [[ $1 != -o ]]; do shift; done; echo bad > "$2"')
+            self.fake(home, "sha256sum", f'exec {shutil.which("sha256sum")} "$@"')
+        text = self.orc("login", SERVER)
+        self.assertEqual(text.count("wrong checksum"), 2, text)
+        self.assertFalse((self.server/".local/bin/delta").exists())
+        # A download that is right.
+        for home in (self.laptop, self.server):
+            self.fake(home, "curl", 'while [[ $1 != -o ]]; do shift; done; f=$2; for url; do :; done\n'
+                      'd=$(mktemp -d); n=$(basename "$url" .tar.gz); mkdir "$d/$n"; printf "#!/bin/sh\\n" > "$d/$n/delta"\n'
+                      'chmod 700 "$d/$n/delta"; tar -czf "$f" -C "$d" "$n"')
+            self.fake(home, "sha256sum", "exit 0")
+        self.assertEqual(self.orc("login", SERVER).count("Installed delta"), 2)
+        self.assertNotIn("delta", self.orc("login", SERVER))
+        for home in (self.laptop, self.server):
+            self.assertTrue((home/".local/bin/delta").is_file())
+
     def test_login_says_which_agents_need_signing_in(self):
         self.install(self.server)
         (self.tmp/"agents").write_text("claude")

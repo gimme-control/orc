@@ -167,6 +167,25 @@ fs::path helper(const string &script) {
 int terminal(const Args &args) {
   return Process(args, fs::current_path(), {}, {}, true).wait();
 }
+int show_diff(const Args &args) {
+  Args cmd{"git"};
+  // Delta formats it, unless you chose a pager for Git. PAGER is not such a choice: delta uses it too.
+  auto chosen = [] {
+    return std::getenv("GIT_PAGER") || !exec({"git", "config", "--get", "core.pager"}).code ||
+           !exec({"git", "config", "--get", "pager.diff"}).code;
+  };
+  if (isatty(STDOUT_FILENO) && !chosen()) {
+    // Over SSH, PATH often lacks the folder where orc login puts it. Git gives this to a shell.
+    const string own = "\"$HOME/.local/bin/delta\"";
+    if (!exec({"sh", "-c", "command -v delta"}).code)
+      cmd.insert(cmd.end(), {"-c", "core.pager=delta"});
+    else if (!exec({"sh", "-c", "test -x " + own}).code)
+      cmd.insert(cmd.end(), {"-c", "core.pager=" + own});
+  }
+  cmd.push_back("diff");
+  cmd.insert(cmd.end(), args.begin(), args.end());
+  return terminal(cmd);
+}
 thread_local const std::atomic_bool *cancel_git = nullptr;
 Result exec(const Args &args) {
   fs::create_directories(home / "tmp");

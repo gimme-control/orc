@@ -163,26 +163,26 @@ class Controls(unittest.TestCase):
         down, up = orcspace.curses.KEY_DOWN, orcspace.curses.KEY_UP
         self.assertEqual(self.sent("n", *"do it", "\r"), ["/a", "chat", "--project", "a", "--request-id", "--agent", "claude",
                                                           "--machine", "oracle", "--", "do it"])
-        self.assertEqual(self.sent("n", *"more", "\t", down, "\t", *"gptx", "\x7f", "\r"), [
-            "/a", "chat", "--project", "a", "--request-id", "--agent", "codex", "--machine", "oracle", "--model", "gpt", "--", "more"])
-        self.assertEqual(self.sent("n", *"x", "\r")[6:11], ["codex", "--machine", "oracle", "--model", "gpt"])  # the last choice stays
-        self.assertEqual(self.sent("n", *"x", "\t", up, "\r")[-4:], ["--machine", "oracle", "--", "x"])  # another agent has other models
-        self.assertEqual(self.sent("n", *"x", *"\t"*4, down, "\r")[:4], ["/b", "chat", "--project", "b"])
+        self.assertEqual(self.sent("n", *"more", "\t", down, "\r", "\r")[5:], ["--agent", "codex", "--machine", "oracle", "--", "more"])
+        self.assertEqual(self.sent("n", *"x", "\r")[6:9], ["codex", "--machine", "oracle"])  # the last choice stays
+        self.assertEqual(self.sent("n", *"x", "\t", "\x10", "\r", "\r")[:4], ["/b", "chat", "--project", "b"])
         self.assertEqual([j["id"] for j in self.app.jobs["b"]], ["1", "3"])  # it shows at once
         self.assertEqual(self.app.sel, ("b", "3"))
 
-    def test_going_on_without_asking_is_chosen_each_time(self):
+    def test_esc_leaves_the_choices_as_they_were(self):
         self.workers()
-        self.app.attach = self.mock()
-        self.assertEqual(self.sent("n", *"x", *"\t"*3, orcspace.curses.KEY_DOWN, "\r")[-3:], ["--auto", "--", "x"])
-        self.assertEqual(self.app.job()["auto"], "1")
-        self.assertNotIn("--auto", self.sent("n", *"x", "\r"))
+        down, left = orcspace.curses.KEY_DOWN, orcspace.curses.KEY_LEFT
+        self.type("n", "x", "\t", down, left, "\x10", "\x1b")
+        box = self.app.box
+        self.assertEqual((box.picking, box.project, box.folder, box.text, self.app.chosen()[:2]), (False, "a", False, "x", ("claude", "oracle")))
+        self.type("\t", down, "y")  # typing keeps the choice and goes on with your text
+        self.assertEqual((box.picking, box.text, self.app.chosen()[0]), (False, "xy", "codex"))
 
     def test_a_chat_can_be_in_the_project_folder(self):
         self.workers()
         self.app.workers["a"][0].update(state="free", liveness="online")
         self.app.attach = self.mock()
-        sent = self.sent("n", *"x", *"\t"*5, orcspace.curses.KEY_DOWN, "\r")
+        sent = self.sent("n", *"x", "\t", orcspace.curses.KEY_RIGHT, "\r", "\r")
         self.assertEqual(sent[-3:], ["--no-worktree", "--", "x"])
         self.assertNotIn("oracle", sent)  # the server has no such folder
         job = self.app.job()
@@ -195,45 +195,6 @@ class Controls(unittest.TestCase):
         self.app.stop = self.mock()
         self.assertIn("--no-worktree", self.sent("s", "\r"))  # and stays there with another agent
         self.assertNotIn("--no-worktree", self.sent("n", *"x", "\r"))
-
-    def test_the_model_comes_from_those_you_used(self):
-        app, (up, down) = self.app, (orcspace.curses.KEY_UP, orcspace.curses.KEY_DOWN)
-        self.workers()
-        app.jobs["b"] = [dict(id=str(n), agent=agent, model=model, created=n, run_status=status, status="completed") for n, (agent, model, status) in enumerate((
-            ("claude", "opus", "review"), ("claude", "haiku", "completed"), ("claude", "opus", "review"), ("claude", "hiaku", "failed"), ("codex", "gpt", "review"), ("codex", "", "review")), 1)]
-        self.type("n", *"x", "\t", "\t")
-        self.assertEqual(app.choices(), (["usual model", "opus", "haiku"], 0))  # the last first, and none that failed
-        self.type(down)
-        self.assertEqual((app.box.pick[2], app.choices()[1]), ("opus", 1))
-        self.type(up, up)
-        self.assertEqual(app.box.pick[2], "haiku")
-        self.type("\x15", *"new")  # or a name of your own
-        self.assertEqual(app.choices(), (["usual model", "opus", "haiku", "new"], 3))
-        self.type(down)
-        self.assertEqual(app.box.pick[2], "")
-
-    def test_another_agent_brings_its_own_model(self):
-        app, box = self.app, lambda: self.app.box.pick
-        self.workers()
-        app.jobs["b"] = [dict(id=str(n), agent=agent, model=model, created=n, status="completed") for n, (agent, model) in enumerate((("claude", "opus"), ("codex", "gpt")), 1)]
-        self.type("n", *"x", "\t", "\t", orcspace.curses.KEY_DOWN)
-        self.assertEqual((app.chosen()[0], box()[2]), ("claude", "opus"))
-        def switch(agent):
-            app.box.field = "who"
-            while app.chosen()[0] != agent:
-                self.type(orcspace.curses.KEY_DOWN)
-        switch("codex")
-        self.assertEqual(box()[2], "")
-        app.box.pick[2] = "gpt"
-        switch("claude")
-        self.assertEqual(box()[2], "opus")
-        switch("codex")
-        self.assertEqual(box()[2], "gpt")
-        for typed in ("new", "opus"):  # a name you typed before you chose the agent stays
-            app.box.pick[2] = typed
-            switch("claude")
-            self.assertEqual(box()[2], typed)
-            switch("codex")
 
     def test_letters_are_not_commands_while_you_write(self):
         self.app.merge = self.app.close = self.mock()
@@ -252,7 +213,7 @@ class Controls(unittest.TestCase):
 
     def test_a_chat_needs_a_machine_that_is_on(self):
         self.workers()
-        self.assertIsNone(self.sent("n", "\t", orcspace.curses.KEY_UP, "\r"))
+        self.assertIsNone(self.sent("n", "\t", orcspace.curses.KEY_UP, "\r", "\r"))
         self.assertIn("desk is offline", self.app.message)
         self.assertTrue(self.app.box)
         self.type("\x1b")
@@ -288,7 +249,7 @@ class Controls(unittest.TestCase):
 
     def test_switching_project_before_typing_saves_in_the_destination(self):
         self.workers()
-        self.type("n", *"\t"*4, orcspace.curses.KEY_DOWN, "beta", "\x1b", "n")
+        self.type("n", "\t", "\x10", "\r", "beta", "\x1b", "n")
         self.assertEqual(self.app.box.text, "")
         self.type("\x1b", "j", "n")
         self.assertEqual(self.app.box.text, "beta")
@@ -332,7 +293,7 @@ class Controls(unittest.TestCase):
     def test_what_fails_is_kept_and_keeps_its_request(self):
         self.workers()
         requests = []
-        for keys in (("n", *"do it", "\r"), ("\r",), ("\t", orcspace.curses.KEY_DOWN, "\r")):
+        for keys in (("n", *"do it", "\r"), ("\r",), ("\t", orcspace.curses.KEY_DOWN, "\r", "\r")):
             self.sent(*keys, error="offline")
             self.assertIn("offline", self.app.message)
             self.assertEqual(self.app.box.text, "do it")  # one key tries again
@@ -423,12 +384,13 @@ class Controls(unittest.TestCase):
         self.assertIsNone(app.box)
         source = app.job()
         source.update(status="running", policy="chat", branch="orc/x", run="1", agent="codex", worker="oracle", auto="1")
-        sent = self.sent("s", *"Review the API", "\t", orcspace.curses.KEY_UP, "\r")
+        sent = self.sent("s", *"Review the API", "\t", orcspace.curses.KEY_UP, "\r", "\r")
         app.stop.assert_called_once_with(source)
         self.assertEqual(sent[1], "chat")
         self.assertEqual(sent[sent.index("--from")+1], "1")
         self.assertEqual(sent[sent.index("--agent")+1], "claude")
-        self.assertIn("--auto", sent)
+        self.assertNotIn("--auto", sent)  # the agent's own settings decide
+        self.assertNotIn("--model", sent)
         self.assertEqual((app.job()["parent"], app.job()["id"]), ("1", "3"))
 
     def test_stopping_waits_for_the_agent(self):
@@ -914,25 +876,23 @@ class Screen(unittest.TestCase):
         self.chats('echo "READY $ORC_MODEL $ORC_AUTO"; read -r')
         self.open()
         self.see("First", "● online")
-        self.keys("n", "Tab")
-        self.see("claude on laptop")
+        self.keys("n")
+        self.see("New chat   claude on laptop   own worktree   tab change")
         self.keys("Tab")
-        self.see("New chat", "usual model   haiku", "enter open")
-        self.keys("Down")
-        self.see_row("New chat", "claude", "haiku", "asks before risky steps")
-        self.keys("Tab", "Down")
-        self.see_row("New chat", "haiku", "keeps going without asking")
-        self.keys("Tab")
-        self.see("own worktree   your project folder")
-        self.keys("Tab")
-        self.see("What do you want to do?", gone=("usual model",))
+        self.see("› claude   laptop", "folder: own worktree", "enter ok")
+        self.keys("Right")
+        self.see("folder: your project folder")
+        self.keys("Left")
+        self.see("folder: own worktree")
+        self.keys("Enter")
+        self.see("What do you want to do?", gone=("folder:",))
         self.write("Second")
         self.keys("C-j", "C-j")
         self.write("part")
         self.keys("Enter")
-        self.see("READY haiku 1", seconds=20)
+        self.see("READY  0", seconds=20)
         job = self.rows("show", 2)[0]
-        self.assertEqual((job["model"], job["auto"], job["prompt"]), ("haiku", "1", "Second\n\npart"))
+        self.assertEqual((job["model"], job["auto"], job["prompt"]), ("", "0", "Second\n\npart"))
 
     def test_what_you_do_not_send_waits_for_you(self):
         self.chats("read -r")

@@ -122,6 +122,7 @@ string toplevel();
 string checkout_root(); // the same, for a command that writes there. ORC_HOME must be somewhere else
 void save(const fs::path &, const string &text); // all of it or nothing
 int terminal(const Args &);
+int show_diff(const Args &); // git diff with these arguments, for a person to read
 fs::path helper(const string &script); // empty when it is not there
 // ssh without a password prompt. Short commands share one connection, which stays open for
 // half a minute. A worker has its own, so that one lost connection ends nothing else.

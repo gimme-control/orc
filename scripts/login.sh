@@ -22,3 +22,4 @@ else
   echo "Installing orc on $server. This takes a minute or two."
   tar -C "$source" -czf - . | remote 'set -e; new=$(mktemp -d); trap "rm -rf $new" EXIT; tar -xzf - -C "$new"; bash "$new/scripts/server.sh" "$new"'
 fi | sed "s/@SERVER@/$server/"
+bash "$source/scripts/delta.sh" </dev/null

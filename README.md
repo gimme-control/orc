@@ -85,11 +85,13 @@ orc init                     # once per project
 ```
 
 `login` needs a server you can reach with `ssh` without a password, with sudo there. It
-installs orc on it. Agents keep working while your laptop is off. After you upgrade orc,
+installs orc on it, and [delta](https://github.com/dandavison/delta) on both for
+readable diffs. Agents keep working while your laptop is off. After you upgrade orc,
 run `orc login` with the same server again.
 
 No server? Skip `login`. `orc init` then runs the agents you have on this computer. With a
-server, `orc init --here` adds this computer as another machine.
+server, `orc init --here` adds this computer as another machine. To get delta without
+`login`, run `bash ~/.local/share/orc/scripts/delta.sh` once.
 
 More in [docs/operations.md](docs/operations.md).
 

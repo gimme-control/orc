@@ -71,6 +71,10 @@ workers before handing off.
 `orc workspace ID` shows the difference from the base, including tracked work
 in progress. Untracked files are listed separately. `orc workspace ID path`
 prints the worktree path on the worker. Both require the existing checkout.
+Diffs open in delta, on the machine that has the files. `orc login` puts a checked
+download in `~/.local/bin` on both machines if they have no delta. A `core.pager`,
+`pager.diff` or `GIT_PAGER` of your own wins. Options go in Git's `[delta]` settings.
+Without delta, Git shows the diff as usual.
 While an agent works on a private copy, the diff reads that copy, new files included.
 Edits you make in a worktree after the worker stops need to be committed before
 handoff or merge. Orc checks local worktrees for unsaved changes. Check remote
