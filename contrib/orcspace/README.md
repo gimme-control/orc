@@ -8,46 +8,58 @@ ln -s "$PWD/contrib/orcspace/orcspace" "$HOME/.local/bin/orcspace"
 orcspace
 ```
 
-Run the link command from the repository root. Register each working project
-with `orc init`. The frontend reads Orc's registered checkout list and uses the
+Run the link command from the repository root after [installing Orc](../../README.md#install).
+Orcspace uses the same `orc` on `PATH` as your shell. Check `command -v orc`
+and `orc version --verbose` to identify the build. For remote projects,
+`orc status` warns when the coordinator runs a different build.
+
+Register each working project with `orc init`. The frontend reads Orc's registered checkout list and uses the
 CLI for operations. State lives in `~/.local/state/orcspace` or `ORCSPACE_HOME`.
 With the default location it can read previous Orcmail state without modifying it.
 
-## Work in one conversation
+## Everything is a chat
 
-Press **n**, type your message and press Enter. Tab selects the harness and
-machine, model, then project if you have several. Type a custom model or use
-the arrows. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves a draft.
-Drafts are separate for each project and for chats and unattended jobs.
-Ask the harness to implement something in the same conversation. **Ctrl-q**
-returns to the list and leaves that session running.
+Press **n**, type your message and press Enter. Tab goes to the agent and machine,
+the model, approvals, then the project if you have several. Type a custom model
+or use the arrows. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves a
+draft for that project. **Ctrl-q** returns to the list and leaves the agent running.
 
-| From the list | Action |
+An agent asks before risky steps unless you choose "keeps going without asking".
+That is chosen again for each chat.
+
+| Key | Action |
 | --- | --- |
-| j / k, Enter | Select, then open a conversation or read a job |
-| N | Explicitly start an unattended job |
-| r | Enter a chat, answer a blocked agent or follow up on a job |
-| T | Publish a short assignment title to project agents. Empty clears it |
-| d | Inspect the diff |
-| f, / | Browse files or search code |
-| w, t | Edit NOTES.md or open a shell in the worktree |
-| p | Stop and save the agent without archiving its conversation |
-| s | Continue saved work in a linked chat with a different harness or model |
-| m | Confirm a manual merge into the current branch |
-| e | Archive a chat, stop a job or close a result |
-| Tab, ?, q | Toggle archive, show keys, go back or quit |
+| n | New chat |
+| j / k, Enter | Select, then open it and talk to its agent |
+| d | What it changed |
+| o | Open its files, search its code, write notes or start a shell |
+| s | Go on with another agent or model |
+| m | Merge into your current branch |
+| e | Archive. Enter in the archive brings a chat back |
+| Tab, ?, q | The archive, all keys, back or quit |
 
-At 105 columns the list and preview appear together. In a live conversation
-at 90 columns or wider, worktree tools open beside the chat. **Ctrl-]** changes
-panes. After Ctrl-q, press the same tool key to return to an open pane.
-Close the tool normally when done. Save and close editors before merging or switching agents.
+| State | Meaning |
+| --- | --- |
+| working | Its agent is busy |
+| your turn | It finished, or it asks you something. ● marks what you have not seen |
+| open | It runs, but this agent does not tell whose turn it is |
+| stopped | No agent runs. Enter goes on with the conversation |
+
+Claude Code and Codex tell whose turn it is through the title of their terminal.
+See [agents/claude](../../scripts/agents/claude) to add this for another agent.
+The title also names the chat, unless you set one with `orc title`.
+
+If a merge conflicts, Orcspace offers to hand it to the same chat. Your commit is
+merged into its branch, its agent sorts the files out, and you merge again.
+
+Jobs from `orc run` are in the same list. Enter shows the report, and Enter again
+talks to the agent. A job that changed nothing goes straight to the archive.
+
+At 105 columns the list and preview appear together. In a live chat at 90 columns
+or wider, its tools open beside it. **Ctrl-]** changes panes. Save and close
+editors before you merge or switch agents.
 See [workspace behavior](../../docs/operations.md#handoffs-and-workspace-tools)
-for remote routing and what carries across a handoff.
-
-Interactive instructions go directly to the harness. On a running unattended
-job, **r** only saves a note. To take over that job, open it and press Enter
-again to confirm stopping the unattended run. A blocked question can be
-answered directly. Merge always asks first.
+for remote routing and what carries across to another agent.
 
 ## Test
 

@@ -1,7 +1,10 @@
 # How to run Codex, which picks its own session ID. See agents/claude for the variables.
 job=(codex exec --json --sandbox workspace-write --color never "${model[@]}" -)
+busy='^[^|]*(Starting|Working|Thinking|Waiting|Undoing)' ready='^(Ready|\[ [!.] \])' topic='\| (.* .*)$'
+how=(--no-daemon -c 'tui.terminal_title=["activity","run-state","thread-title"]')
+if [[ ${ORC_AUTO:-0} == 1 ]]; then how+=(--sandbox workspace-write --ask-for-approval never); fi
 # Its shared background server would belong to one session, and no other session can reach it.
-chat=(codex --no-daemon "${model[@]}" ${prompt:+"$prompt"})
+chat=(codex "${how[@]}" "${model[@]}" ${prompt:+"$prompt"})
 # Without an ID, the last conversation in this folder is the one.
-if [[ ${ORC_RESUME:-0} == 1 ]]; then chat=(codex resume --no-daemon "${model[@]}" "${session:---last}"); fi
+if [[ ${ORC_RESUME:-0} == 1 ]]; then chat=(codex resume "${how[@]}" "${model[@]}" "${session:---last}" ${prompt:+"$prompt"}); fi
 credentials=.codex/auth.json login="codex login --device-auth"

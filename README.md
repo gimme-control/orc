@@ -6,8 +6,8 @@ Start with `orc chat` or open [Orcspace](contrib/orcspace), the optional termina
 frontend. Ask questions, delegate in the same chat and come back to inspect the
 work. The CLI also supports unattended execution.
 
-- A **job** gets a task, works alone and ends with a report.
-- A **chat** is for you to talk in. It stays until you close it.
+- A **chat** is where you and an agent work. It stays until you close it.
+- `orc run` starts one that works alone and ends with a report, for scripts. The commands call it a job.
 
 You read, ask questions, and merge what is good. You never wait for one agent before
 starting the next.
@@ -101,9 +101,9 @@ A machine is anything that runs `orc worker`.
 
 ## Orcspace
 
-[Orcspace](contrib/orcspace) keeps a list of conversations beside the selected
-session. Press `n` for chat, `Ctrl-q` to leave it running and `d` to inspect
-the diff. Orc works independently of this frontend.
+[Orcspace](contrib/orcspace) keeps a list of your chats beside the selected one,
+and says whose turn it is. Press `n` for a new chat, `Ctrl-q` to leave it running
+and `d` to see what it changed. Orc works independently of this frontend.
 
 ## How it works
 

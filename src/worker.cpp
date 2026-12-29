@@ -2,6 +2,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <future>
+#include <regex>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -134,6 +135,7 @@ struct Attempt {
   size_t offset = 0, unanswered = 0;
   bool collected = false;
   string memo, start; // the commit it goes on from
+  string turn, topic; // what the coordinator knows, see look()
   Outcome state = Outcome::Failed;
   string detail;
   Attempt(const Config &c, Row row)
@@ -257,6 +259,7 @@ struct Attempt {
                      {"ORC_CHAT", open ? "1" : "0"},
                      {"ORC_RESUME", again() ? "1" : "0"},
                      {"ORC_MODEL", job["model"]},
+                     {"ORC_AUTO", job["auto"] == "1" ? "1" : "0"},
                      {"ORC_BRANCH", job["branch"]},
                      {"ORC_USAGE_FILE", (dir / "tokens").string()},
                      {"ORC_PROJECT", lease.project},
@@ -327,7 +330,7 @@ struct Attempt {
       if (Clock::now() >= next) {
         stream(false);
         if (tty) {
-          std::istringstream now(checked(tmux(label, {"display-message", "-p", "#{pane_dead} #{session_attached} #{window_activity}"})));
+          std::istringstream now(checked(tmux(label, {"display-message", "-p", "#{pane_dead} #{session_attached} #{window_activity} #{pane_title}"})));
           int dead = 0, people = 0;
           std::time_t active = 0;
           now >> dead >> people >> active;
@@ -335,8 +338,11 @@ struct Attempt {
           // Nobody is here and the agent does nothing. Free its memory, the conversation stays.
           if (cfg.idle && !people && std::time(nullptr) - active >= cfg.idle)
             return 0;
+          string title;
+          std::getline(now >> std::ws, title);
+          look(title);
         }
-        next = Clock::now() + (tty ? 5s : 1s);
+        next = Clock::now() + (tty ? 2s : 1s);
       }
       std::this_thread::sleep_for(delay);
       delay = std::min(delay * 2, 100ms);
@@ -345,7 +351,61 @@ struct Attempt {
   }
   // A run that is opened again goes on. It must not start on its task once more.
   bool again() { return !job["current"].empty(); }
-  string prompt() { return again() ? "" : job["prompt"]; }
+  string prompt() { return again() ? job["say"] : job["prompt"]; }
+  // Agents show in the title of their terminal if they work or wait for you. Their file in
+  // scripts/agents says how, and job.sh saves that: two patterns, and one for the topic.
+  void look(const string &title) {
+    std::ifstream file(dir / "title");
+    string busy, ready, about;
+    if (!std::getline(file, busy) || !std::getline(file, ready) || !std::getline(file, about) || busy.empty())
+      return;
+    string now, what = topic;
+    try {
+      std::smatch found;
+      now = std::regex_search(title, std::regex(busy)) ? "working" : std::regex_search(title, std::regex(ready)) ? "yours" : "";
+      if (std::regex_search(title, found, std::regex(about)) && found.size() > 1)
+        what = clip(found[1], 200);
+    } catch (const std::regex_error &e) {
+      note(string("cannot read the title of the terminal: ") + e.what());
+      fs::remove(dir / "title");
+      return;
+    }
+    if (now == turn && what == topic)
+      return;
+    try {
+      beat({{"turn", now}, {"topic", what}});
+      turn = now;
+      topic = what;
+    } catch (const Offline &e) {
+      lost_contact(e);
+    }
+  }
+  // Merge a newer commit into the work, so that the agent can sort out the conflicts in its
+  // files. They are committed with their marks, and orc merge refuses those until they are gone.
+  void absorb() {
+    const auto &onto = job["onto"];
+    if (onto.empty())
+      return;
+    require(is_commit(onto), "invalid commit to merge");
+    const Args quiet{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"};
+    auto run = [&](Args args) {
+      args.insert(args.begin(), quiet.begin(), quiet.end());
+      args.insert(args.begin(), {"git", "-C", tree});
+      return exec(args);
+    };
+    if (run({"cat-file", "-e", onto + "^{commit}"}).code)
+      git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", onto});
+    commit_work(tree, job["branch"], message(), true);
+    if (!run({"merge-base", "--is-ancestor", onto, "HEAD"}).code)
+      return;
+    const string title = "Merge " + onto.substr(0, 12) + " into " + (job["policy"] == "chat" ? "chat " : "job ") + job["id"];
+    const auto merged = run({"merge", "-q", "--no-ff", "-m", title, onto});
+    if (!merged.code)
+      return;
+    const auto head = run({"rev-parse", "--git-path", "MERGE_HEAD"}).out;
+    require(fs::exists(tree / head.substr(0, head.find('\n'))), "cannot merge " + onto + ": " + merged.out + merged.error);
+    commit_work(tree, job["branch"], title + ", with conflicts", true);
+  }
   void checkout() {
     if (again()) {
       if (!fs::exists(tree / ".git")) // its files were cleaned up
@@ -376,6 +436,7 @@ struct Attempt {
     start = g({"rev-parse", "HEAD"});
     if (!ready(true))
       return;
+    absorb();
     auto args = cfg.cmd;
     for (auto &a : args)
       if (a == "{prompt}")

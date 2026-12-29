@@ -21,7 +21,9 @@ commits your file changes when you exit, so do not commit or push. Your final me
 your report, and goes into that commit: plain text, what you did, the evidence, and any
 open question."; fi
 file=$(agent_file "$ORC_AGENT")
+busy='' ready='' topic='' # see agents/claude
 source "$file"
+if [[ ${ORC_CHAT:-0} == 1 ]]; then printf '%s\n' "$busy" "$ready" "$topic" > "$out/title"; fi
 printf %s "$session" > "$out/session" # before the start, so that a stopped job can be opened too
 if [[ ${ORC_CHAT:-0} == 1 ]]; then exec "$@" "${chat[@]}"; fi
 exec python3 "$scripts/agent-log.py" "$out" "$@" "${job[@]}" <<<"$prompt"

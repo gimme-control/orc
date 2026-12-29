@@ -2,5 +2,6 @@
 session=${session:-ses_$(tr -d - </proc/sys/kernel/random/uuid)}
 # Its shared background server would run the commands outside this job.
 job=(opencode run --format json --standalone --session "$session" "${model[@]}" -- "$prompt")
+# Its title never says whose turn it is, and its own settings decide what it asks.
 chat=(opencode mini --standalone --session "$session" "${model[@]}" ${prompt:+--prompt "$prompt"})
 credentials=.local/share/opencode/auth.json login="opencode auth login"

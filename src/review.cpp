@@ -79,6 +79,9 @@ string merge(const Client &c, const Row &t, const string &title) {
   if (!contains(candidate)) {
     require(git(".", {"status", "--porcelain", "--untracked-files=no"}).empty(), "commit or stash your own changes first");
     protect_local_files(candidate);
+    auto marked = git(".", {"diff", "--name-only", "-G", "^>>>>>>> [0-9a-f]{40}", "HEAD..." + candidate, "--"});
+    std::replace(marked.begin(), marked.end(), '\n', ' ');
+    require(marked.empty(), "conflict marks are left in " + marked + ", ask its agent to finish with orc attach " + id);
     auto done = exec({"git", "merge", "--no-ff", "--no-overwrite-ignore", "-q", "-m",
                       "Merge " + what + ": " + title, candidate});
     if (done.code) {
@@ -131,6 +134,17 @@ Row follow_up(const Client &c, const Row &t, const string &text) {
                          (tip.empty() ? "" : " Its changes are already in the commit you start from.") +
                          part("The earlier task", t.at("prompt")) +
                          part("The earlier report", t.at("memo") == t.at("detail") ? "" : t.at("memo"))}};
+}
+
+Row conflicts(const Client &c) {
+  const auto commit = git(".", {"rev-parse", "HEAD"});
+  const auto into = exec({"git", "symbolic-ref", "--short", "-q", "HEAD"}).out;
+  if (hosted(c))
+    send_commit(c.project, commit);
+  return {{"onto", commit},
+          {"say", "I merged " + (into.empty() ? "my current commit" : into.substr(0, into.find('\n'))) + " (" + commit.substr(0, 12) +
+                      ") into your branch. Where both changed the same lines, the files now have conflict marks "
+                      "(<<<<<<< and >>>>>>>). Sort them out: keep what both sides wanted, leave no marks, and check that it works."}};
 }
 
 // Empty when nothing would be forgotten by closing the job.

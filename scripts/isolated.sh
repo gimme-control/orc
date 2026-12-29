@@ -37,6 +37,10 @@ out=$(dirname "$PWD")
 label=$(basename "$out")
 [[ $label =~ ^orc-[0-9]+-[0-9]+-[0-9a-f]{20}$ ]] || { echo "This is not a worktree of Orc" >&2; exit 2; }
 copy=$agent_home/jobs/$label
+# Orc can merge into this worktree between two sessions. The copy must take that over first, or
+# saving its older files would undo the merge. This file names the last commit that it has.
+head=$(git rev-parse HEAD) merged=
+if git rev-parse -q --verify 'HEAD^2' >/dev/null && [[ ! -s $out/copied || $(<"$out/copied") != "$head" ]]; then merged=1; fi
 
 as_agent() { # UNIT DIRECTORY PROGRAM ARGS...
   local unit=$1 dir=$2 writable=$copy how=(--wait --pipe) terminal=${TERM:-xterm}
@@ -65,6 +69,10 @@ as_agent() { # UNIT DIRECTORY PROGRAM ARGS...
 
 if [[ ${1:-} == --save ]]; then
   sudo -n -u orc-agent test -d "$copy/work" || exit 0 # it never started
+  if [[ -n $merged && -s $out/copied ]]; then
+    echo "The agent did not start after the merge. Its files are saved the next time." >&2
+    exit 0
+  fi
   for step in thaw stop; do sudo -n systemctl "$step" "orc-job-$label-*.service" || true; done
   # This worktree holds what was saved last, so only newer changes are left.
   saved=$(git rev-parse 'HEAD^{tree}')
@@ -89,12 +97,24 @@ git bundle create -q - "refs/heads/$branch" | as_agent "$unit-copy" "$copy" bash
   set -e
   cat > .bundle
   if [[ -d work ]]; then # opened again, with its files as the agent left them
-    git -C work fetch -q ../.bundle "$1"
+    cd work
+    git fetch -q ../.bundle "$1"
+    new=$(git rev-parse FETCH_HEAD)
+    if [[ -n $2 ]] && ! git merge-base --is-ancestor "$new" HEAD; then
+      git() { command git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c user.name=orc -c user.email=orc@localhost "$@"; }
+      rm -f .git/index.lock
+      git add -A
+      files=$(git commit-tree -p "$new^1" -m "Files of the last session" "$(git write-tree)")
+      git reset -q --hard "$files"
+      git merge -q --no-ff -m "Take over the merge" "$new" || { git add -A; git commit -qm "Take over the merge, with conflicts"; }
+    fi
+    cd ..
   else
     rm -rf new
     git clone -q -b "$1" .bundle new
     git -C new remote remove origin
     mv new work
   fi
-  rm .bundle' _ "$branch"
+  rm .bundle' _ "$branch" "$merged"
+echo "$head" > "$out/copied"
 as_agent "$unit-run" "$copy/work" "$@"

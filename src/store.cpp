@@ -136,6 +136,17 @@ void migrate(DB &db) {
                "UPDATE tasks SET parent=(SELECT p.id FROM tasks p WHERE p.project=tasks.project AND p.id<tasks.id AND "
                "p.id=CAST(substr(tasks.prompt,instr(tasks.prompt," + continues + ")+length(" + continues + ")) AS INTEGER)) "
                "WHERE instr(prompt," + continues + ")").c_str());
+  // AUTO: the agent does not stop for approvals. SAY and ONTO: what to tell it, and which commit
+  // to merge into its branch first, when its session is opened again.
+  if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='onto'").empty())
+    db.script("ALTER TABLE tasks ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;"
+              "ALTER TABLE tasks ADD COLUMN say TEXT NOT NULL DEFAULT '';"
+              "ALTER TABLE tasks ADD COLUMN onto TEXT NOT NULL DEFAULT ''");
+  // Whose turn it is in a session, what it is about, and since when it is yours.
+  if (db.query("SELECT 1 FROM pragma_table_info('runs') WHERE name='turned'").empty())
+    db.script("ALTER TABLE runs ADD COLUMN turn TEXT NOT NULL DEFAULT '';"
+              "ALTER TABLE runs ADD COLUMN topic TEXT NOT NULL DEFAULT '';"
+              "ALTER TABLE runs ADD COLUMN turned INTEGER");
   // Projects that share a database can each have a worker of the same name.
   if (db.query("SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk").empty()) {
     db.script("ALTER TABLE workers RENAME TO old_workers");
@@ -168,6 +179,8 @@ DB &database() {
                  "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
                  "('task_history','queued_tasks','inbox_order','recent_failures'))=4 AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='parent') AND "
+                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='onto') AND "
+                 "EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name='turned') AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk)").empty())
       migrate(*d);
     return d;
@@ -211,8 +224,8 @@ void model(const string &s) {
 }
 const string now = "CAST(strftime('%s','now') AS INTEGER)";
 const string view =
-    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,t.parent,
- r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status,
+    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,t.parent,t.auto,
+ r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status,r.turn,r.topic,r.turned,
  (SELECT title FROM titles WHERE task=t.id) AS title
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
 const string silent = "No contact with the worker. The job may still be running there and "
@@ -327,7 +340,7 @@ Rows claim(DB &db, Row &p, bool idle) {
   // A job that names no agent gets the first one here. Custom workers offer "default".
   const auto &offered = p.at("agent");
   p["first"] = ("," + offered + ",").find(",default,") == string::npos ? offered.substr(0, offered.find(',')) : "default";
-  auto jobs = q(R"SQL(SELECT id,prompt,base,CASE agent WHEN 'default' THEN :first ELSE agent END AS chosen,tags,policy,model,current
+  auto jobs = q(R"SQL(SELECT id,prompt,base,CASE agent WHEN 'default' THEN :first ELSE agent END AS chosen,tags,policy,model,current,auto,say,onto
  FROM tasks INDEXED BY queued_tasks
  WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||chosen||',')>0
  AND CASE WHEN policy IN ('chat','open') THEN :chats ELSE :jobs END='1'
@@ -355,7 +368,8 @@ Rows claim(DB &db, Row &p, bool idle) {
     // Reattaching reuses the run id and resets started. Keep the earlier intervals.
     q("INSERT INTO meters(run,prior_seconds) SELECT id,max(0,coalesce(finished,started)-started) FROM runs WHERE id=:run "
       "ON CONFLICT(run) DO UPDATE SET prior_seconds=prior_seconds+excluded.prior_seconds");
-    const auto run = q("UPDATE runs SET status='running',interactive=:interactive,host=:host,mail=:mail,token=:token,"
+    q("UPDATE tasks SET say='',onto='' WHERE id=:id");
+    const auto run = q("UPDATE runs SET status='running',turn='',interactive=:interactive,host=:host,mail=:mail,token=:token,"
                        "detail='',finished=NULL,started=" + now + ","
                        "expires=" + now + "+60 WHERE id=:run RETURNING session,branch").front();
     j["session"] = run.at("session");
@@ -408,6 +422,12 @@ Rows supervise(DB &db, Row &p, const string &op, const string &run_status) {
   }
   if (op == "beat") {
     q("UPDATE runs SET expires=" + now + "+60 WHERE id=:run");
+    if (p.contains("turn")) {
+      require(p["turn"].empty() || p["turn"] == "working" || p["turn"] == "yours", "invalid turn");
+      p["topic"] = clip(p["topic"], 200);
+      q("UPDATE runs SET turned=CASE WHEN :turn='yours' AND turn!='yours' THEN " + now + " ELSE turned END,"
+        "turn=:turn,topic=CASE :topic WHEN '' THEN topic ELSE :topic END WHERE id=:run");
+    }
     return q(p["report"] == "1" ? "SELECT status,memo FROM tasks WHERE id=:id" : "SELECT status FROM tasks WHERE id=:id");
   }
   if (!p["input_tokens"].empty() && !p["output_tokens"].empty()) {
@@ -448,6 +468,9 @@ Rows assign(DB &db, Row &p, const string &project) {
   p["policy"] = chat ? "chat" : "submitted";
   if (chat)
     p["private"] = "1";
+  if (!chat || p["auto"].empty())
+    p["auto"] = "0";
+  number(p["auto"], 0, 1);
   name(p.at("agent"));
   tags(p.at("tags"));
   model(p["model"]);
@@ -471,7 +494,7 @@ Rows assign(DB &db, Row &p, const string &project) {
   if (!p["request_id"].empty()) {
     name(p["request_id"]);
     auto old = q(R"SQL(SELECT t.id,t.status,
-      t.policy=:policy AND t.prompt=:prompt AND :agent IN ('default',t.agent) AND t.tags=:tags AND t.private=:private AND t.model=:model
+      t.policy=:policy AND t.prompt=:prompt AND :agent IN ('default',t.agent) AND t.tags=:tags AND t.private=:private AND t.model=:model AND t.auto=CAST(:auto AS INTEGER)
         AND coalesce(t.parent,0)=CAST(:parent AS INTEGER)
         AND r.original_base=:base AS same
       FROM requests r JOIN tasks t ON t.id=r.task
@@ -483,8 +506,8 @@ Rows assign(DB &db, Row &p, const string &project) {
       return old;
     }
   }
-  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model,parent) "
-           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model,NULLIF(:parent,'')) RETURNING id,status");
+  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model,parent,auto) "
+           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model,NULLIF(:parent,''),:auto) RETURNING id,status");
   if (!p["request_id"].empty()) {
     p["id"] = created.front().at("id");
     q("INSERT INTO requests VALUES(:project,:request_id,:id,:base)");
@@ -706,7 +729,7 @@ Rows say(DB &db, Row &p, const Row &task, bool mail) {
 }
 
 // stop, open and retry
-Rows change(DB &db, const Row &p, const string &op, const Row &task) {
+Rows change(DB &db, Row &p, const string &op, const Row &task) {
   auto set = [&](const string &what) { return db.query("UPDATE tasks SET " + what + " WHERE id=:id RETURNING id,status", p); };
   const auto &status = task.at("status");
   const bool chat = task.at("policy") == "chat", ran = !task.at("run").empty();
@@ -714,7 +737,7 @@ Rows change(DB &db, const Row &p, const string &op, const Row &task) {
   if (op == "stop") {
     // Nobody came to open it, so it is what it was before.
     if (status == "queued" && ran)
-      return set("status=" + earlier + ",policy=CASE policy WHEN 'open' THEN 'submitted' ELSE policy END");
+      return set("say='',onto='',status=" + earlier + ",policy=CASE policy WHEN 'open' THEN 'submitted' ELSE policy END");
     // The worker of a lost job is told if it ever comes back.
     if (status == "failed" || status == "lost")
       return set("status='stopped'");
@@ -727,11 +750,15 @@ Rows change(DB &db, const Row &p, const string &op, const Row &task) {
   require(!live && status != "queued" && status != "running" && status != "stopping", "already active");
   if (op == "open") {
     require(chat || ran, "never ran");
-    return set("status='queued',policy=CASE policy WHEN 'chat' THEN policy ELSE 'open' END");
+    // With a commit to merge, the work is then compared with that commit.
+    require(p["onto"].empty() || (ran && is_commit(p["onto"])), "invalid commit");
+    p.try_emplace("say", "");
+    return set("status='queued',say=:say,onto=:onto,base=CASE :onto WHEN '' THEN base ELSE :onto END,"
+               "policy=CASE policy WHEN 'chat' THEN policy ELSE 'open' END");
   }
   require(!chat, "a chat is not retried");
   // Authored memos and questions remain in messages. A fresh run owns its own preview.
-  return set("status='queued',current=NULL,memo='',explicit=0,policy='submitted'");
+  return set("status='queued',current=NULL,memo='',explicit=0,policy='submitted',say='',onto=''");
 }
 
 Rows handle(DB &db, Row &p, const string &worker, bool read_only) {

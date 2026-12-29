@@ -52,10 +52,10 @@ class ChatTest(unittest.TestCase):
         self.run_cmd("tmux", "-L", task["session"], "has-session", ok=False)
         return task
 
-    def attach(self, action="attach"):
+    def attach(self, action="attach", *flags):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-        client = subprocess.Popen([Orc, action, "1"], env=self.env, cwd=self.repo,
+        client = subprocess.Popen([Orc, action, "1", *flags], env=self.env, cwd=self.repo,
                                   stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
 
@@ -78,8 +78,8 @@ class ChatTest(unittest.TestCase):
 
         self.addCleanup(cleanup)
         label = self.show()["session"]
-        self.until(lambda: self.run_cmd("tmux", "-L", label, "display-message", "-p",
-                                        "#{session_attached}").strip() == "1")
+        self.until(lambda: subprocess.run(["tmux", "-L", label, "display-message", "-p", "#{session_attached}"],
+                                          env=self.env, capture_output=True, text=True).stdout.strip() == "1")
         return master, client
 
     def test_chat_watch_detach_and_return(self):
@@ -128,6 +128,97 @@ open('answer', 'w').write(input())
             self.run_cmd(Orc, "worker", "--name", "node", "--chats", "--drain", "--agent", "claude", "--", "bash", "-c", code)
             self.assertEqual((n, self.show(n)["status"]), (n, status))
         self.assertEqual(self.git("show", self.show(2)["branch"] + ":made"), "hi")
+
+    def worker_for(self, code, agent="claude"):
+        """A worker whose agents run CODE, with the real job.sh."""
+        self.env.pop("TMUX", None)
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        (self.bin / agent).write_text("#!/bin/bash\n" + code + "\n")
+        (self.bin / agent).chmod(0o755)
+        script = Path(__file__).resolve().parents[1] / "scripts/job.sh"
+        self.worker = subprocess.Popen([Orc, "worker", "--name", "node", "--chats", "--agent", agent, "--", "bash", script],
+                                       env=self.env, cwd=self.repo)
+        self.addCleanup(lambda: (self.worker.terminate(), self.worker.wait(20)))
+
+    def press(self, *keys, id=1):
+        session = self.show(id)["session"]
+        self.until(lambda: (self.home / "runs" / session / "ready").exists())
+        self.run_cmd("tmux", "-L", session, "send-keys", "-t", session, *keys)
+
+    def test_whose_turn_it_is(self):
+        """From the title of the terminal, as Claude and Codex set it."""
+        for n, (agent, busy, ready, topic) in enumerate((
+                ("claude", "\u25d0 Claude Code", "\u2733 Fix the parser", "Fix the parser"),
+                ("codex", "\u2827 Working | 01a2bf7e-9ac8-7eb1", "[ ! ] Action Required | Add tests", "Add tests"),
+                ("codex", "\u2827 Working | Add tests", "Ready | Add tests", "Add tests"),
+                ("codex", "Something else", "\u2827 Thinking | Add tests", None)), 1):
+            with self.subTest(agent=agent, ready=ready):
+                title = "printf '\\033]0;%s\\007' "
+                self.orc("chat", "--agent", agent)
+                self.worker_for(f"[[ -z ${{TMUX:-}} || {agent} == codex ]] || exit 9\n{title}'{busy}'; read -r; {title}'{ready}'; read -r", agent)
+                self.until(lambda: self.show(n)["turn"] == ("working" if topic else "") and self.show(n)["run_status"] == "running")
+                self.assertEqual((self.show(n)["topic"], self.show(n)["turned"]), ("", "") if ready[0] != "R" else ("Add tests", ""))
+                self.press("Enter", id=n)
+                self.until(lambda: self.show(n)["turn"] == ("yours" if topic else "working"))
+                task = self.show(n)
+                self.assertEqual(task["topic"], topic or "Add tests")
+                self.assertEqual(bool(task["turned"]), bool(topic))
+                self.press("Enter", id=n)
+                self.until(lambda: self.show(n)["status"] == "idle")
+                self.assertEqual(self.show(n)["turned"], task["turned"])  # still there when its agent has left
+                self.worker.terminate()
+                self.worker.wait(20)
+
+    def test_approvals_are_asked_for_unless_you_say_so(self):
+        for n, (agent, auto, flag) in enumerate((("claude", True, "--permission-mode auto"), ("claude", False, "--permission-mode"),
+                                                 ("codex", True, "--ask-for-approval never"), ("codex", False, "--ask-for-approval")), 1):
+            self.orc("chat", "--agent", agent, *["--auto"]*auto, "hello")
+            self.worker_for('echo "$*" > said', agent)
+            self.until(lambda: self.show(n)["status"] == "idle")
+            said = self.git("show", self.show(n)["branch"] + ":said")
+            self.assertEqual(flag in said, auto, said)
+            self.assertTrue(said.endswith("hello"), said)
+            self.assertEqual(self.show(n)["auto"], str(int(auto)))
+            self.worker.terminate()
+            self.worker.wait(20)
+        self.orc("run", "--auto", "a job never asks", ok=False)
+
+    def test_the_agent_of_a_chat_sorts_out_its_conflicts(self):
+        commit = lambda text: ((self.repo / "song").write_text(text), self.git("add", "."), self.git("commit", "-qm", "song"))
+        def refused():
+            p = subprocess.run([Orc, "merge", "1"], env=self.env, cwd=self.repo, capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0)
+            return p.stderr
+        commit("la\n")
+        self.orc("chat", "--agent", "claude", "sing one")
+        self.worker_for('last="${@: -1}"; [[ -e ../once ]] || { touch ../once; echo one >> song; exit; }\n'
+                        'echo "$last" > ../told; read -r; [[ $REPLY != fix ]] || sed -i "/^[<=>]\\{7\\}/d" song')
+        self.until(lambda: self.show()["status"] == "idle")
+        commit("la\ntwo\n")
+        self.assertIn("onflicts in song", refused())
+        head = self.git("rev-parse", "HEAD")
+
+        def again(answer):
+            _, client = self.attach("attach", "--resolve")
+            run = self.home / "runs" / self.show()["session"]
+            self.until(lambda: (run / "told").exists())
+            text = (run / "work/song").read_text()
+            self.press(answer, "Enter")
+            self.until(lambda: self.show()["status"] == "idle")
+            client.wait(20)
+            return text, (run / "told").read_text()
+
+        text, told = again("leave")
+        self.assertIn("<<<<<<<", text)
+        self.assertIn("I merged main (" + head[:12], told)
+        self.assertIn("onflict marks are left in song", refused())
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        again("fix")  # already merged, so only the marks are left
+        diff = self.run_cmd(Orc, "diff", "1")
+        self.assertIn("+one", diff)
+        self.assertNotIn("+two", diff)  # only what the chat did
+        self.run_cmd(Orc, "merge", "1")
+        self.assertEqual(sorted((self.repo / "song").read_text().split()), ["la", "one", "two"])
 
     def test_chat_and_job_run_side_by_side(self):
         """With one slot, for a permanent worker and for one that leaves when nothing is queued."""

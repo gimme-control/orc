@@ -13,8 +13,12 @@ if (( isolated )); then mode=acceptEdits strict=(--strict-mcp-config); fi
 job=(claude -p --permission-mode "$mode" --permission-prompts none --strict-mcp-config
   --session-id "$session" --output-format stream-json --verbose "${model[@]}")
 # A conversation without a message was never saved, so it cannot be resumed.
-chat=(bash -c 'how=--session-id
+ask=()
+if [[ ${ORC_AUTO:-0} == 1 ]]; then ask=(--permission-mode auto); fi
+# Inside tmux its title stands still, so it must not know.
+busy='^(◐|◑|⠂|⠐) ' ready='^✳ ' topic='^[^ ]+ (?!Claude Code$)(.+)$'
+chat=(env -u TMUX -u TMUX_PANE bash -c 'how=--session-id
   if compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/$0.jsonl" >/dev/null; then how=--resume; fi
-  exec claude "$how" "$0" "$@"' "$session" "${strict[@]}" "${model[@]}" ${prompt:+"$prompt"})
+  exec claude "$how" "$0" "$@"' "$session" "${strict[@]}" "${ask[@]}" "${model[@]}" ${prompt:+"$prompt"})
 # For server.sh: where a login is saved, and how to log in.
 credentials=.claude/.credentials.json login="claude auth login"

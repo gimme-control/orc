@@ -120,7 +120,7 @@ int join(const Client &c, const Row &t, bool watch) {
 }
 
 // Opens a session here, and starts its agent again when that has ended.
-int attach(const Client &c, Row t, bool yes) {
+int attach(const Client &c, Row t, bool yes, const Row &more) {
   const Row job{{"id", t.at("id")}};
   const auto &id = job.at("id");
   auto until = [&](int seconds, auto done) {
@@ -134,6 +134,7 @@ int attach(const Client &c, Row t, bool yes) {
   };
   require(t.at("policy") == "chat" || !t.at("run").empty(), "never ran");
   const bool live = t.at("run_status") == "running";
+  require(more.empty() || (!live && t.at("status") != "queued"), "stop it first with orc stop " + id);
   if (live && t.at("interactive") == "1")
     return join(c, t, false);
   require(isatty(STDIN_FILENO) && isatty(STDOUT_FILENO), "attach needs a terminal");
@@ -145,7 +146,11 @@ int attach(const Client &c, Row t, bool yes) {
   }
   const bool reopen = t.at("status") != "queued";
   if (reopen)
-    t["status"] = c.ask("open", job).at(0).at("status");
+    t["status"] = c.ask("open", [&] {
+      auto row = more;
+      row["id"] = id;
+      return row;
+    }()).at(0).at("status");
   std::cout << "Waiting for the agent to start..." << std::endl;
   if (!until(20, [&] { return t.at("status") != "queued"; })) {
     if (reopen)

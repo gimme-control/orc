@@ -48,7 +48,9 @@ orc close 42                # finish with it
 * Ctrl-b then d leaves the agent running. `orc watch ID` only looks.
 * When you leave the agent itself, its changes are saved to the `orc/*` branch and the chat is `idle`. `attach` goes on with the same conversation and the same files.
 * An agent nobody talks to ends after an hour and is saved the same way. A chat takes no slot, has no deadline and never merges by itself. If its machine restarts, open it again.
-* `merge` takes what a chat has saved so far and leaves it open.
+* `merge` takes what a chat has saved so far and leaves it open. If it conflicts, `orc attach ID --resolve` merges your current commit into the chat's branch, conflict marks included, and asks its agent to sort them out. The agent must not be running. `merge` refuses files that still have those marks.
+* `orc chat --auto` lets the agent go on without asking for approvals, as far as its own settings allow. Without it the agent asks as usual.
+* `orc show` says whose turn it is if the agent tells through the title of its terminal. The worker reads only that title. An [agent file](../scripts/agents/claude) gives the patterns.
 * A chat on the server opens from every computer with that server and project. One on another machine opens there, or from elsewhere with `ORC_ATTACH=desk=SSH_ALIAS`. That needs inbound SSH to the account that runs the worker.
 * Orc does not record what a chat shows. The agent keeps the conversation.
 * `attach` on a running job asks first, stops the unattended run, then opens its conversation with the same files and restrictions. An ended job opens directly. What you change is saved to its branch when you leave. If saving fails, orc says why and the files stay where they are.
@@ -77,6 +79,11 @@ push any later commits to the job branch before using them. For another worker, 
 and a route to the same project. No host is chosen from agent output.
 
 ### Usage
+
+For `orc usage`, install Orc 0.6.0 or later on both the client and the
+coordinator. Check `orc version --verbose` for the local build and
+`orc status` for a server mismatch. Worker processes need to be running
+the updated build to report tokens. Upgrading does not backfill old counts.
 
 `orc usage` groups project runs by harness, requested model and worker.
 Each graph is relative to its largest group. Elapsed time includes idle
@@ -152,8 +159,8 @@ The worker checks for decisions every second locally and every four seconds over
 
 Use `orc reply ID --note TEXT` to save a note even if the job has ended.
 Use `orc reply ID --answer TEXT` to answer a pending question. It fails if
-the job is no longer waiting. Neither form starts another job. Orcspace uses
-these forms so a change of state while typing cannot start new work.
+the job is no longer waiting. Neither form starts another job. Orcspace answers
+with the second, so a change of state while typing cannot start new work.
 
 ### Transport
 

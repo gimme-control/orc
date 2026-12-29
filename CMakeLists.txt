@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(orc VERSION 0.5.0 LANGUAGES CXX)
+project(orc VERSION 0.6.0 LANGUAGES CXX)
 add_executable(orc src/main.cpp src/display.cpp src/store.cpp src/process.cpp src/remote.cpp src/review.cpp src/server.cpp src/transport.cpp src/worker.cpp)
 file(GLOB ORC_INPUTS CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" src/*.cpp src/*.hpp scripts/*.sh scripts/*.py scripts/agents/* mcp/*.py)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ORC_INPUTS})
-set(content "")
+# A release bump must also change the revision compared by orc login.
+set(content "${PROJECT_VERSION}")
 foreach(input IN LISTS ORC_INPUTS)
   file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${input}" digest)
   string(APPEND content "${digest}")

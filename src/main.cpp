@@ -243,6 +243,8 @@ int submit(Call &k) {
   p["tags"] = o.get("--requires");
   p["parent"] = o.get("--parent");
   p["private"] = o.flag("--private") ? "1" : "0";
+  if (chat && o.flag("--auto"))
+    p["auto"] = "1";
   const bool handoff = chat && std::find(o.args.begin(), o.args.end(), "--from") != o.args.end();
   const auto from = handoff ? o.get("--from") : "";
   require(!handoff || !from.empty(), "expected a source ID for --from");
@@ -354,10 +356,13 @@ int review(Call &k) {
 }
 
 int open_job(Call &k) {
-  const bool yes = k.o.flag("--yes");
+  const bool yes = k.o.flag("--yes"), resolve = k.o.flag("--resolve");
   take_id(k);
   end(k.o);
-  return attach(k.c, job(k), yes);
+  const auto task = job(k);
+  if (resolve)
+    require(!task.at("branch").empty() && task.at("run_status") != "running", "stop it first with orc stop " + task.at("id"));
+  return attach(k.c, task, yes, resolve ? conflicts(k.c) : Row{});
 }
 
 int watch(Call &k) {

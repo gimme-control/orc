@@ -570,6 +570,8 @@ void render_show(std::ostream &out, const Style &st, const View &v, const Rows &
     state += ", waiting for your review";
   else if (status == "idle")
     state += ", a chat you can open again";
+  else if (status == "running" && get(t, "turn") == "yours")
+    state += ", your turn";
   field("Status", state, status_sgr(status));
   if (!get(t, "parent").empty())
     field("Follows", "job " + clean(get(t, "parent"), false), "");
@@ -1356,8 +1358,9 @@ const std::vector<Command> &commands() {
        "  --local   do not use the server",
        "orc init"},
       {"chat", "Start", "[MESSAGE]", "Talk to an agent, in its own worktree and branch",
-       "orc chat [--from ID] [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--request-id KEY] [MESSAGE]",
+       "orc chat [--from ID] [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--auto] [--request-id KEY] [MESSAGE]",
        "  --from ID   new chat from saved work, prompt and report. No private harness transcript.\n"
+       "  --auto      the agent goes on without asking you for approval, as far as it supports that\n"
        "It stays until you close it. Leave with Ctrl-b d and return with orc attach ID, from any computer\n"
        "that uses the same server. An agent nobody talks to ends after an hour. The conversation stays.",
        "orc chat \"How does the parser work?\""},
@@ -1408,10 +1411,11 @@ const std::vector<Command> &commands() {
        "  --run RUN      an earlier run, see orc show ID\n"
        "  --tail BYTES   only the last BYTES bytes so far, 1 to 1048576",
        "orc watch 12"},
-      {"attach", "Look", "ID", "Open a chat, or take over a job's conversation", "orc attach ID [--yes]",
+      {"attach", "Look", "ID", "Open a chat, or take over a job's conversation", "orc attach ID [--yes | --resolve]",
        "A job that is still working is stopped first. Its conversation goes on with its files, and\n"
        "your changes are saved to its branch when you leave the agent. Ctrl-b d leaves it running.\n"
-       "  --yes   stop a running job without asking",
+       "  --yes       stop a running job without asking\n"
+       "  --resolve   merge your current commit into its branch and ask the agent to sort out the conflicts",
        "orc attach 12"},
       {"reply", "Decide", "ID TEXT", "Answer an agent, or go on with a job that has ended",
        "orc reply ID TEXT [--note | --answer] [--request-id KEY]",

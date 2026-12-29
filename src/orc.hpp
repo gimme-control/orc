@@ -162,8 +162,9 @@ bool work_here(const string &project, const string &host);
 int diff(const Client &, const Row &task, bool stat);
 string merge(const Client &, const Row &task, const string &title);
 string unmerged(const Row &task);
+Row conflicts(const Client &); // what attach needs so that the agent merges your branch into its own
 Row follow_up(const Client &, const Row &task, const string &text);
 int workspace_tool(const Client &, const Row &, const string &tool, bool machine);
-int attach(const Client &, Row task, bool yes);
+int attach(const Client &, Row task, bool yes, const Row &more = {}); // MORE goes with opening it again
 int join(const Client &, const Row &task, bool watch);
 } // namespace orc

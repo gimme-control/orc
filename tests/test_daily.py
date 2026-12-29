@@ -421,7 +421,7 @@ class Daily(Base):
 
     def test_oracle_chat_runs_inside_agent_copy(self):
         self.oracle_job(job=False)
-        self.tool("codex", """assert sys.argv[1:] == ['--no-daemon', '--model', 'example']
+        self.tool("codex", """assert sys.argv[1:] == ['--no-daemon', '-c', 'tui.terminal_title=["activity","run-state","thread-title"]', '--model', 'example']
 assert os.isatty(0) and 'ORC_MAIL' not in os.environ
 assert Path.cwd().parent.parent == d/'agents/jobs'
 Path('answer').write_text('saved')
@@ -433,12 +433,56 @@ Path('answer').write_text('saved')
         self.assertEqual(task["status"], "idle", task)
         self.assertEqual(self.git("show", task["branch"] + ":answer"), "saved")
 
+    def test_a_merge_reaches_the_agent_copy(self):
+        """Its older files must not undo what was merged into the chat."""
+        commit = lambda **files: ([(self.repo/name).write_text(text) for name, text in files.items()],
+                                  self.git("add", "."), self.git("commit", "-qm", "mine"))
+        commit(song="la\n", other="old\n")
+        self.oracle_job(job=False)
+        self.tool("codex", """
+if not Path('mine').exists():
+    Path('mine').write_text('1'); Path('song').write_text('la\\none\\n')
+else:
+    text = Path('song').read_text()
+    assert '<<<<<<<' in text and Path('other').read_text() == 'new\\n', text
+    assert not (d/'late').exists() or Path('late').read_text() == 'unsaved'
+    Path('song').write_text('la\\none\\ntwo\\n')
+""")
+        for late in (False, True):
+            with self.subTest(late=late):
+                n = 1 + late
+                self.orc("chat", "--agent", "codex")
+                self.run_cmd(*self.isolated_worker())
+                self.assertEqual(self.show(n)["status"], "idle", self.show(n))
+                base = self.git("rev-parse", "HEAD")
+                commit(song="la\ntwo\n", other="new\n")
+                if late:  # something that could not be saved
+                    (self.tmp/"agents/jobs"/self.show(n)["session"]/"work/late").write_text("unsaved")
+                    self.flag("late")
+                master, slave = os.openpty()  # attach needs a terminal
+                client = subprocess.Popen([Orc, "attach", str(n), "--resolve"], env=self.env, cwd=self.repo,
+                                          stdin=slave, stdout=slave, stderr=slave)
+                self.wait("the chat to open", lambda: self.show(n)["status"] == "queued")
+                self.run_cmd(*self.isolated_worker())
+                client.kill()
+                client.wait()
+                os.close(master)
+                os.close(slave)
+                task = self.show(n)
+                self.assertEqual(task["status"], "idle", task)
+                files = lambda name: self.git("show", f"{task['branch']}:{name}")
+                self.assertEqual((files("song"), files("other"), files("mine")), ("la\none\ntwo", "new", "1"))
+                if late:
+                    self.assertEqual(files("late"), "unsaved")
+                self.git("reset", "-q", "--hard", base)
+
     def test_codex_chats_share_no_server(self):
         # The one that Codex starts by itself lives in the first chat, and the next chat waits for it and fails.
         script = 'model=() prompt=hi session=$1; source "$0"; printf "%s " "${chat[@]}"'
         file = Path(__file__).resolve().parents[1]/"scripts/agents/codex"
-        for resume, session, command in (("0", "", "codex --no-daemon hi "), ("1", "", "codex resume --no-daemon --last "),
-                                         ("1", "abc", "codex resume --no-daemon abc ")):
+        how = '--no-daemon -c tui.terminal_title=["activity","run-state","thread-title"]'
+        for resume, session, command in (("0", "", f"codex {how} hi "), ("1", "", f"codex resume {how} --last hi "),
+                                         ("1", "abc", f"codex resume {how} abc hi ")):
             self.assertEqual(subprocess.run(["bash", "-c", script, file, session], env={**self.env, "ORC_RESUME": resume},
                                             capture_output=True, text=True, check=True).stdout, command)
 

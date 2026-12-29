@@ -11,9 +11,15 @@ for current behavior.
 
 - **Flat delegation.** Agents report directly to me. I set priorities and make
   tradeoffs. No management agents or recursive delegation by default.
-- **Chat first.** I can discuss an idea, ask for implementation, leave and come
-  back to the same conversation. Orcspace should let me do that without choosing
-  between a job and a chat up front.
+- **A chat is the only primitive. There are no separate jobs.** I can discuss an
+  idea, ask for implementation, leave and come back to the same conversation.
+  Working with agents is not email: no replies that start new work, no saved notes
+  and no reports to file. `orc run` stays in the CLI for scripts, and its jobs
+  open as chats.
+- **Whose turn it is.** The list says working, your turn or stopped. If a harness
+  does not tell, it says open. Never guess.
+- **Approvals.** I choose for each chat whether its agent asks me or keeps going.
+  Asking is the default.
 - **Direct visibility.** Keep the project list and conversation preview. Show a
   short title, state, harness, model, machine and branch. Questions and results
   belong in the conversation. I choose what to inspect and when.
@@ -28,6 +34,9 @@ for current behavior.
 - **Execution.** Keep Orc a CLI and Orcspace its terminal interface. Let me pick
   the harness, model and local or remote machine. The harness manages execution,
   tool approvals and running tests.
+- **Installation.** Install Orc independently. Orcspace uses the same `orc`
+  on `PATH` as the terminal. Keep the frontend optional and avoid bundling a
+  second CLI with it.
 - **Access.** Use my account on the selected machine, subject to the harness's
   permissions. Avoid a separate `orc-agent` account. Use Git worktrees to keep
   edits separate. Worktrees do not restrict access to other files or credentials.
@@ -43,14 +52,15 @@ for current behavior.
 
 ## Lifecycle and coordination
 
-- Keep the existing lifecycle. Leaving the UI detaches. Idle agents can exit
+- Leaving the UI detaches. Idle agents can exit
   after the default hour. Reopen the same conversation using the harness's
   native resume support. Check interrupted work before retrying.
 - When switching harnesses, continue from saved code and a short written
   handoff. Keep the original session available. Private native transcripts
   stay with their harness.
 - Use shared repository docs and concise, read-only `orc status` for awareness.
-  I assign the work, manage dependencies and resolve conflicts at merge time.
+  I assign the work and manage dependencies. Merge conflicts go back to the chat
+  that has them, and I merge again when they are sorted out.
   Worktrees see the docs at their own commit. They do not automatically see
   another agent's unmerged decisions.
 - Open concern: independent changes can disagree about behavior even with
