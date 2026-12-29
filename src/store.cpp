@@ -177,12 +177,14 @@ DB &database() {
     d->script("PRAGMA foreign_keys=ON;");
     // Only skip the writer lock for an already current installation. All
     // migration decisions are made after BEGIN IMMEDIATE in migrate().
+    // Everything migrate() adds must be checked here, or existing databases never get it.
     if (d->query("SELECT 1 FROM pragma_user_version WHERE user_version=3 AND "
                  "(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('titles','meters'))=2 AND "
                  "(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN "
                  "('task_history','queued_tasks','inbox_order','recent_failures'))=4 AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='parent') AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='onto') AND "
+                 "EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='worktree') AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name='turned') AND "
                  "EXISTS(SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk)").empty())
       migrate(*d);

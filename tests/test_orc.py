@@ -1,6 +1,7 @@
 """Black-box acceptance suite. Only disposable repositories and Orc homes."""
 
 import concurrent.futures
+import contextlib
 import fcntl
 import json
 import os
@@ -170,6 +171,19 @@ class OrcTest(unittest.TestCase):
         self.assertEqual(self.rpc("claim", **node, project="other"), [])
         self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers")], [("away", "0"), ("laptop", "1")])
         self.assertEqual([(w["name"], w["busy"]) for w in self.orc("workers", "--project", "other")], [("laptop", "0")])
+
+    def test_an_existing_database_gets_every_new_column(self):
+        import sqlite3
+        self.orc("run", "before the upgrade")
+        for table, column in (("tasks", "parent"), ("tasks", "onto"), ("tasks", "worktree"), ("runs", "turned")):
+            with self.subTest(column=column):
+                with contextlib.closing(sqlite3.connect(self.home / "orc.sqlite3")) as db:  # as an older orc made it
+                    for added in ("auto", "say", "onto") if column == "onto" else \
+                            ("turn", "topic", "turned") if column == "turned" else (column,):
+                        db.execute(f"ALTER TABLE {table} DROP COLUMN {added}")
+                    db.commit()
+                self.assertEqual(self.show(1)["worktree"], "1")
+                self.orc("chat", "--agent", "claude")
 
     def test_chat_capability_does_not_change_headless_jobs(self):
         self.orc("run", "ordinary", "--agent", "claude")
