@@ -2304,6 +2304,27 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
     def origin(self, *args):
         return self.git("--git-dir", str(self.home.parent / "origin.git"), *args)
 
+    def test_diff_uses_delta_unless_git_has_a_pager(self):
+        self.run_cmd(Orc, "run", "x")
+        self.run_cmd(Orc, "worker", "--once", "--", "bash", "-c", "echo made > made")
+        home = self.home.parent / "a home"
+        tools = home / ".local/bin"
+        tools.mkdir(parents=True)
+        for name in ("delta", "mine"):
+            (tools / name).write_text(f"#!/bin/sh\necho by {name}\ncat\n")
+            (tools / name).chmod(0o700)
+        self.env["HOME"] = str(home)  # not on PATH, as over SSH
+        for command in (("diff", 1), ("workspace", 1, "diff")):
+            code, said = self.on_terminal(*command)
+            self.assertEqual(code, 0, said)
+            self.assertIn("by delta", said)
+            self.assertIn("made", said)
+        self.assertNotIn("by delta", self.run_cmd(Orc, "diff", "1"))  # only for a person
+        self.git("config", "core.pager", f"'{tools}/mine'")
+        said = self.on_terminal("diff", 1)[1]
+        self.assertIn("by mine", said)
+        self.assertNotIn("by delta", said)
+
     def test_diff_reads_a_private_copy_while_the_agent_works(self):
         self.fake_agents(True)
         worker = self.start_job()

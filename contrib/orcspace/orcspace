@@ -190,12 +190,12 @@ class Box:
     """A place to write, at the bottom of the screen."""
     def __init__(self, key, name, verb, hint, send, project=None, pick=None):
         self.key, self.name, self.verb, self.hint, self.send = key, name, verb, hint, send  # KEY is the name of its draft
-        self.project, self.pick = project, pick  # where something new goes, PICK is [agent, machine, model]
+        self.project, self.pick = project, pick  # where something new goes, PICK is [agent, machine]
         self.text, self.at, self.room = "", 0, 80
         self.about = ""  # what an answer is about
         self.done = lambda: None  # called when you are through with it
-        self.field = "text"  # or who, model, auto, folder, project: what the keys change
-        self.auto = False  # the agent does not stop for approvals
+        self.picking = False  # the keys choose who does it, and where
+        self.before = None  # what esc goes back to
         self.folder = False  # it works in the project folder, without a worktree
         self.source = None  # the chat that a new agent goes on with
 
@@ -316,10 +316,9 @@ def start():
 
 KEYS = [("n", "new chat"), ("enter", "open it and talk to its agent"), ("ctrl-q", "back to the list. The agent goes on"),
         ("d", "diff: what it changed"), ("ctrl-]", "switch between a chat and its diff"),
-        ("s", "switch to another agent or model. The work carries over"), ("m", "merge into your branch"),
+        ("s", "switch to another agent. The work carries over"), ("m", "merge into your branch"),
         ("e", "archive. Enter in the archive brings a chat back"), ("tab", "the archive, and back"),
         ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
-APPROVALS = ["asks before risky steps", "keeps going without asking"]
 PLACES = ["own worktree", "your project folder"]
 ENTER = "\r", curses.KEY_ENTER
 ERASE = "\x7f", "\b", curses.KEY_BACKSPACE
@@ -344,8 +343,7 @@ class App:
         self.drafts = load("drafts.json")
         self.stamp = cache.get("time", 0)
         self.workers = cache.get("workers", {})
-        # The last choice, of which NEW is [agent, machine, model]. And of each agent the last model
-        self.picks = {"new": ["", "", ""], "models": {}, **cache.get("picks", {})}
+        self.picks = {"new": ["", ""], **cache.get("picks", {})}  # the last agent and machine
         self.errors, self.details = {}, {}
         self.online = None  # not known until orc answers
         self.loading, self.last = set(), 0  # answers to wait for, and when we asked
@@ -745,10 +743,11 @@ class App:
     def hints(self):
         """The keys that matter here. ? lists them all."""
         job, box = self.job(), self.box
-        if box and box.field != "text":
-            return ["↑ ↓ change" + ", or type a name"*(box.field == "model"), "tab next", "enter " + box.verb, "esc later"]
+        if box and box.picking:
+            several = not box.source and len(self.projects) > 1
+            return ["↑↓ agent", "←→ folder"] + ["^p project"]*several + ["enter ok", "esc cancel"]
         if box:
-            return ["enter " + box.verb] + ["tab options"]*bool(box.project) + ["^j new line", "^g editor", "esc later"]
+            return ["enter " + box.verb, "^j new line", "^g editor", "esc later"]
         go = ["n new", "tab chats" if self.archive else "tab archive", "? keys", "q quit"]
         if not job:
             return go
@@ -791,47 +790,59 @@ class App:
     def draw_box(self, end, w):
         """What you write and where it goes, above line END. Returns how many lines that takes."""
         box, room = self.box, max(1, end//2 - 2)
+        if box.picking:
+            return self.draw_picker(end, w)
         box.room = max(1, w - 3)
         rows = list(places(box.text, box.room))
         at = max(n for n, row in enumerate(rows) if row[0] <= box.at)
         first = max(0, at - room + 1)
         shown = rows[first:first + room]
-        y, x, choices = end - len(shown), 1, box.field != "text"
-        self.put(y - 2 - choices, 0, "─"*w, self.dim)
-        for field, text, attr in self.goes():
-            self.put(y - 1 - choices, x, text, curses.A_REVERSE if field == box.field else attr)
-            x += width(text)
-            if field == box.field:
-                self.cursor = y - 1 - choices, min(x, w - 1)
-            x += 3
-        if choices:
-            names, now = self.choices()
-            start, x = 0, 1
-            while start < now and sum(width(name) + 3 for name in names[start:now + 1]) > w:
-                start += 1
-            for n, name in enumerate(names[start:], start):
-                self.put(y - 1, x, name, self.accent if n == now else self.dim)
-                x += width(name) + 3
+        y, x = end - len(shown), 1
+        self.put(y - 2, 0, "─"*w, self.dim)
+        for text, attr in self.goes():
+            self.put(y - 1, x, text, attr)
+            x += width(text) + 3
         for n, (a, b) in enumerate(shown):
             self.put(y + n, 1, box.text[a:b])
         if not box.text:
             self.put(y, 1, box.hint, self.dim)
-        if box.field == "text":
-            self.cursor = y + at - first, 1 + width(box.text[rows[at][0]:box.at])
-        return len(shown) + 2 + choices
+        self.cursor = y + at - first, 1 + width(box.text[rows[at][0]:box.at])
+        return len(shown) + 2
+
+    def draw_picker(self, end, w):
+        """The agents to choose from, and where the work goes."""
+        box, found = self.box, self.where(self.box.project)
+        now = found.index(self.chosen()) if found else 0
+        under = [f"folder: {PLACES[box.folder]}   ← → to use {PLACES[not box.folder]}"]
+        if not box.source and len(self.projects) > 1:
+            under.append(f"project: {box.project}   ^p for the next one")
+        room = max(1, min(len(found), end - len(under) - 3))
+        first = max(0, now - room + 1)
+        y = end - len(under) - 1 - room
+        self.put(y - 1, 0, "─"*w, self.dim)
+        wide = max((width(agent) for agent, _, _ in found), default=0) + 3
+        for n, (agent, machine, online) in enumerate(found[first:first + room], first):
+            text = ("› " if n == now else "  ") + agent + " "*(wide - width(agent)) + machine + "   (offline)"*(not online)
+            self.put(y + n - first, 1, text, self.accent | curses.A_BOLD if n == now else 0 if online else self.dim)
+        if not found:
+            self.put(y, 1, "No machine for this folder.", self.red)
+        for n, text in enumerate(under):
+            self.put(end - len(under) + n, 1, text, self.yellow if n == 0 and box.folder else self.dim)
+        self.cursor = y + now - first, 1
+        return len(under) + room + 2
 
     def goes(self):
-        """The line above your text, as (field, text, color)."""
-        yield "", self.box.name, self.accent | curses.A_BOLD
+        """The line above your text, as (text, color)."""
+        yield self.box.name, self.accent | curses.A_BOLD
         if self.box.about:
-            yield "", self.box.about, 0
+            yield self.box.about, 0
         if self.box.project:
             agent, machine, online = self.chosen() or ("usual agent", "the server", True)
-            yield "who", f"{agent} on {machine}" + ", offline"*(not online), 0 if online else self.red
-            yield "model", self.box.pick[2] or "usual model", 0 if self.box.pick[2] else self.dim
-            yield "auto", APPROVALS[self.box.auto], self.yellow if self.box.auto else self.dim
-            yield "project", self.box.project, 0
-            yield "folder", PLACES[self.box.folder], self.yellow if self.box.folder else self.dim
+            yield f"{agent} on {machine}" + ", offline"*(not online), 0 if online else self.red
+            yield PLACES[self.box.folder], self.yellow if self.box.folder else self.dim
+            if len(self.projects) > 1:
+                yield self.box.project, 0
+            yield "tab change", self.dim
 
     # The conversation with an agent, in a window that stays open when you come back
 
@@ -1109,52 +1120,25 @@ class App:
         found = self.where(self.box.project)
         return next((place for place in found if [*place[:2]] == self.box.pick[:2]), found[0] if found else None)
 
-    def used(self, agent):
-        """The models this agent worked with, the last one first. orc knows no others."""
-        jobs = [j for jobs in self.jobs.values() for j in jobs if j.get("agent") == agent and j.get("model") and j.get("run_status") != "failed"]
-        return list(dict.fromkeys(j["model"] for j in sorted(jobs, key=lambda j: -int(j.get("created") or 0))))
+    def pick(self, step):
+        found = self.where(self.box.project)
+        if found:
+            to = (found.index(self.chosen()) + step) % len(found)
+            self.box.pick[:] = found[to][:2]
 
-    def choices(self):
-        """What the field you are in can be, and which of them it is."""
+    def move_to(self, project):
+        """Something new goes to another project, and so does what you wrote."""
         box = self.box
-        if box.field == "project":
-            names = sorted(self.projects)
-            return names, names.index(box.project)
-        if box.field == "auto":
-            return APPROVALS, int(box.auto)
-        if box.field == "folder":
-            return PLACES, int(box.folder)
-        if box.field == "who":
-            found = self.where(box.project)
-            return [f"{agent} on {machine}" + ", offline"*(not online) for agent, machine, online in found], found.index(self.chosen()) if found else 0
-        names = list(dict.fromkeys(["", *self.used((self.chosen() or [""])[0]), box.pick[2]]))
-        return ["usual model", *names[1:]], names.index(box.pick[2])
-
-    def change(self, step):
-        box, (names, now) = self.box, self.choices()
-        to = (now + step) % max(1, len(names))
-        if box.field == "project":
-            self.keep()
-            previous = box.key
-            box.project = names[to]
-            box.key = f"new/chat/{box.project}"
-            if box.text.strip() and not self.drafts.get(box.key, {}).get("text") and box.key not in self.sending:
-                self.drafts[box.key] = self.drafts.pop(previous)
-                save("drafts.json", self.drafts)
-            self.compose(box)
-        elif box.field == "auto":
-            box.auto = bool(to)
-        elif box.field == "folder":
-            box.folder = bool(to)
-        elif box.field == "model":
-            box.pick[2] = names[to] if to else ""
-        elif names:
-            before, (agent, machine, _), model = self.chosen()[0], self.where(box.project)[to], box.pick[2]
-            # Another agent has other models, so it gets back its own. A name that is new here was meant for it.
-            if agent != before and (not model or model in self.used(before) and model not in self.used(agent)):
-                self.picks["models"][before] = model
-                model = self.picks["models"].get(agent, "")
-            box.pick[:] = agent, machine, model
+        if project == box.project:
+            return
+        self.keep()
+        previous = box.key
+        box.project = project
+        box.key = f"new/chat/{project}"
+        if box.text.strip() and not self.drafts.get(box.key, {}).get("text") and box.key not in self.sending:
+            self.drafts[box.key] = self.drafts.pop(previous)
+            save("drafts.json", self.drafts)
+        self.compose(box)
 
     def compose(self, box):
         while box.key in self.sending:  # the one before it is still on its way
@@ -1173,14 +1157,9 @@ class App:
     def write(self, c):
         """A key for the box."""
         box = self.box
-        fields = ["text"]
-        if box.project:
-            fields.extend(("who", "model", "auto"))
-            if not box.source and len(self.projects) > 1:
-                fields.append("project")
-            fields.append("folder")
-        step = {curses.KEY_UP: -1, curses.KEY_LEFT: -1, curses.KEY_DOWN: 1, curses.KEY_RIGHT: 1}.get(c)
-        if c in ("\x1b", "\x03"):
+        if box.picking:
+            self.choose(c)
+        elif c in ("\x1b", "\x03"):
             self.keep()
             self.box = None
             box.done()
@@ -1188,18 +1167,32 @@ class App:
             if box.text.strip() or box.project:
                 box.send(box.text.strip())
         elif c in ("\t", curses.KEY_BTAB):
-            box.field = fields[(fields.index(box.field) + (1 if c == "\t" else -1)) % len(fields)]
+            if box.project:
+                box.picking, box.before = True, (list(box.pick), box.folder, box.project)
         elif c == "\x07":
             self.editor()
-        elif box.field == "text":
+        else:
             box.edit(c)
-        elif step:
-            self.change(step)
-        elif box.field == "model":
-            model = box.pick[2]
-            box.pick[2] = "" if c == "\x15" else model[:-1] if c in ERASE else model + clean(c).strip() if isinstance(c, str) else model
-        elif isinstance(c, str) and c.isprintable():  # so you want to write
-            box.field = "text"
+
+    def choose(self, c):
+        """A key for the list of agents."""
+        box = self.box
+        if c in (curses.KEY_UP, curses.KEY_DOWN):
+            self.pick(1 if c == curses.KEY_DOWN else -1)
+        elif c in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            box.folder = not box.folder
+        elif c == "\x10" and not box.source:  # Ctrl-p
+            names = sorted(self.projects)
+            self.move_to(names[(names.index(box.project) + 1) % len(names)])
+        elif c in ("\x1b", "\x03"):
+            pick, box.folder, project = box.before
+            box.pick[:] = pick
+            self.move_to(project)
+            box.picking = False
+        elif c in ENTER or c in ("\t", curses.KEY_BTAB):
+            box.picking = False
+        elif isinstance(c, str) and (c.isprintable() or len(c) > 1):  # so you want to write
+            box.picking = False
             box.edit(c)
 
     def editor(self):
@@ -1266,38 +1259,37 @@ class App:
                 save("drafts.json", self.drafts)
         box = Box(key, "New chat", "open", "What do you want to do?", self.begin, project, self.picks["new"])
         if source:
-            box.source, box.auto, box.folder = source, source.get("auto") == "1", source.get("worktree") == "0"
-            box.pick = [source.get("agent", ""), source.get("worker", ""), source.get("model", "")]
+            box.source, box.folder = source, source.get("worktree") == "0"
+            box.pick = [source.get("agent", ""), source.get("worker", "")]
             box.name = "Switch " + self.name(source)
             box.hint = "What next? The work and your first message carry over, the conversation does not."
         self.compose(box)
 
     def begin(self, text):
         box, project = self.box, self.box.project
-        source, auto, folder = box.source, box.auto, box.folder
+        source, folder = box.source, box.folder
         parent = source["id"] if source else ""
         repo, place = self.projects[project], self.chosen()
         if project in self.workers and not (place and place[2]):
             self.message = f"{place[1]} is offline." if place else (
                 "No worker runs in your project folder. Run orc init --here in it." if folder else "No machine is connected. Run orc init in this project.")
             return
-        agent, machine, model = *(place or ("", ""))[:2], box.pick[2]
+        agent, machine = (place or ("", ""))[:2]
         commit = git(repo, "rev-parse", "HEAD").stdout.strip()  # another commit makes it another request
         def work(request):
             if source:
                 self.stop(source)
             args = ["chat", "--project", project, "--request-id", request]
             args += ["--from", parent] if parent else []
-            for flag, value in (("--agent", agent), ("--machine", machine), ("--model", model)):
+            for flag, value in (("--agent", agent), ("--machine", machine)):
                 args += [flag, value] if value else []
-            return rows(repo, *args, *["--auto"]*auto, *["--no-worktree"]*folder, *(["--", text] if text else []))[0]["id"]
+            return rows(repo, *args, *["--no-worktree"]*folder, *(["--", text] if text else []))[0]["id"]
         def started(number):
-            self.add(project, number, prompt=text, agent=agent, model=model, parent=parent, policy="chat", auto=str(int(auto)), worktree=str(int(not folder)))
-            self.picks["models"][agent] = model
+            self.add(project, number, prompt=text, agent=agent, parent=parent, policy="chat", worktree=str(int(not folder)))
             self.remember()
             self.show((project, number))
             self.attach(self.job())
-        self.send(OPENING, ["chat", project, agent, machine, model, auto, folder, commit, parent], work, started)
+        self.send(OPENING, ["chat", project, agent, machine, folder, commit, parent], work, started)
 
     def answer(self, job):
         """Its agent asked with orc block, and is paused until you answer."""

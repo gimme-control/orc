@@ -71,7 +71,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
       std::cout << "No changes yet." << std::endl;
       return 0;
     }
-    return terminal({"git", "diff", "--no-ext-diff", t.at("base"), now, "--"});
+    return show_diff({"--no-ext-diff", t.at("base"), now, "--"});
   }
   // Don't stage untracked files merely to make them visible during review.
   const auto extra = git(tree, {"ls-files", "--others", "--exclude-standard"});
@@ -83,7 +83,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
     std::cout << "No changes yet." << std::endl;
     return 0;
   }
-  return terminal({"git", "diff", "--no-ext-diff", t.at("base"), "--"});
+  return show_diff({"--no-ext-diff", t.at("base"), "--"});
 }
 
 int join(const Client &c, const Row &t, bool watch) {

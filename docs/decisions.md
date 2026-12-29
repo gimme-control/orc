@@ -29,8 +29,8 @@ for current behavior.
   open as chats.
 - **Whose turn it is.** The list says working, your turn or stopped. If a harness
   does not tell, it says open. Never guess.
-- **Approvals.** I choose for each chat whether its agent asks me or keeps going.
-  Asking is the default.
+- **New chat.** Orcspace only asks which agent, machine and folder. I choose the
+  model and approvals inside the harness.
 - **Direct visibility.** Keep the project list and conversation preview. Show a
   short title, state, harness, model, machine and branch. Questions and results
   belong in the conversation. I choose what to inspect and when.
@@ -43,7 +43,7 @@ for current behavior.
 ## What Orc owns
 
 - **Execution.** Keep Orc a CLI and Orcspace its terminal interface. Let me pick
-  the harness, model and local or remote machine. The harness manages execution,
+  the harness and local or remote machine. The harness manages execution,
   tool approvals and running tests.
 - **Installation.** Install Orc independently. Orcspace uses the same `orc`
   on `PATH` as the terminal. Keep the frontend optional and avoid bundling a
@@ -52,7 +52,8 @@ for current behavior.
   permissions. Avoid a separate `orc-agent` account. Use Git worktrees to keep
   edits separate. Worktrees do not restrict access to other files or credentials.
 - **Diff.** From a conversation, open its diff beside the chat. Browsing files,
-  code search, notes and shells are out of scope for now.
+  code search, notes and shells are out of scope for now. Delta formats it. It is an
+  optional dependency that `orc login` installs, and my own Git pager wins.
 - **Continuity.** Conversations should outlive individual agent processes.
   I should be able to replace an agent without losing the project's decisions.
   Keep basic guidance in `AGENTS.md`, longer decisions in repository Markdown

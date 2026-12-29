@@ -32,6 +32,8 @@ if [[ -n $source ]]; then
   mv "$HOME/.local/bin/orc.new" "$HOME/.local/bin/orc"
 fi
 
+bash "$scripts/delta.sh" </dev/null
+
 # The worker uses the login account and that account's installed harnesses.
 mkdir -p "$HOME/.local/state/orc/capacity"
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
