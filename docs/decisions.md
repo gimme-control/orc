@@ -40,9 +40,8 @@ for current behavior.
 - **Access.** Use my account on the selected machine, subject to the harness's
   permissions. Avoid a separate `orc-agent` account. Use Git worktrees to keep
   edits separate. Worktrees do not restrict access to other files or credentials.
-- **Workspace navigation.** From a conversation, open its diff, browse and
-  search code, edit Markdown or start a shell in the right checkout. Use existing
-  terminal tools and SSH. Allow code or a document beside the chat.
+- **Diff.** From a conversation, open its diff beside the chat. Browsing files,
+  code search, notes and shells are out of scope for now.
 - **Continuity.** Conversations should outlive individual agent processes.
   I should be able to replace an agent without losing the project's decisions.
   Keep basic guidance in `AGENTS.md`, longer decisions in repository Markdown

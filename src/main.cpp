@@ -217,7 +217,7 @@ int open_chat(Call &k) {
   return k.st.tty ? attach(k.c, job(k), false) : 0;
 }
 
-// Workspace tools can edit files after the worker has saved its last commit.
+// Someone can edit files after the worker has saved its last commit.
 void check_saved(const Row &task) {
   require(task.at("run_status") != "lost", "check the disconnected worker before using its branch");
   require(task.at("detail").find("NOT committed") == string::npos &&
@@ -429,7 +429,7 @@ int title(Call &k) {
 
 int workspace(Call &k) {
   take_id(k);
-  const auto tool = k.o.args.empty() ? "shell" : k.o.pop();
+  const auto tool = k.o.args.empty() ? "diff" : k.o.pop();
   end(k.o);
   require(!k.machine || tool == "path", "--json requires workspace ID path");
   return workspace_tool(k.c, job(k), tool, k.machine);

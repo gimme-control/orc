@@ -56,7 +56,7 @@ orc close 42                # finish with it
 * `attach` on a running job asks first, stops the unattended run, then opens its conversation with the same files and restrictions. An ended job opens directly. What you change is saved to its branch when you leave. If saving fails, orc says why and the files stay where they are.
 * `orc chat --json` only queues it and returns the ID.
 
-### Handoffs and workspace tools
+### Handoffs and the diff
 
 Use `orc stop ID` to end a live agent, then check `orc show ID` for a saved
 result. Run `orc chat --from ID --agent NAME --model MODEL "Next step"`.
@@ -66,17 +66,15 @@ if it already includes the work. It carries the earlier assignment and report
 The old session is still accessible. Check for uncommitted edits on remote
 workers before handing off.
 
-`orc workspace ID` opens a shell. Add `files` for Yazi or the editor,
-`edit` for NOTES.md, `search` for ripgrep or git grep, `diff` for the difference
-from the base including tracked work in progress, or `path` for the worktree
-path on the worker. Untracked files are listed separately. The commands use
-the worker's tools and editor environment. They require the existing checkout.
-Changes you make there are ordinary Git changes. Edits made after the worker
-stops need to be committed before handoff or merge. Orc checks local
-worktrees for unsaved changes. Check remote worktrees on the worker, and
-push any later commits to the job branch before using them. For another worker, set
-`ORC_ATTACH=desk=SSH_ALIAS` on this computer. The worker needs Orc installed
-and a route to the same project. No host is chosen from agent output.
+`orc workspace ID` shows the difference from the base, including tracked work
+in progress. Untracked files are listed separately. `orc workspace ID path`
+prints the worktree path on the worker. Both require the existing checkout.
+Edits you make in a worktree after the worker stops need to be committed before
+handoff or merge. Orc checks local worktrees for unsaved changes. Check remote
+worktrees on the worker, and push any later commits to the job branch before
+using them. For another worker, set `ORC_ATTACH=desk=SSH_ALIAS` on this computer.
+The worker needs Orc installed and a route to the same project. No host is
+chosen from agent output.
 
 ### Usage
 

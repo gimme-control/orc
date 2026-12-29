@@ -44,7 +44,7 @@ orc chat "How does the parser work?" # or talk to one
 | `orc log` | All jobs |
 | `orc status --brief` | Shared assignments in this project |
 | `orc title ID TEXT` | Publish a short title to project agents |
-| `orc workspace ID [TOOL]` | Open shell, files, search, edit, diff or path on the worker |
+| `orc workspace ID` | What it changed so far, also while it works |
 | `orc usage` | Elapsed time and reported tokens by harness, model and worker |
 | `orc show ID` | One job: its report, messages and runs |
 | `orc diff ID` | What it changed |

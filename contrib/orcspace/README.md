@@ -32,7 +32,6 @@ That is chosen again for each chat.
 | n | New chat |
 | j / k, Enter | Select, then open it and talk to its agent |
 | d | What it changed |
-| o | Open its files, search its code, write notes or start a shell |
 | s | Go on with another agent or model |
 | m | Merge into your current branch |
 | e | Archive. Enter in the archive brings a chat back |
@@ -56,9 +55,8 @@ Jobs from `orc run` are in the same list. Enter shows the report, and Enter agai
 talks to the agent. A job that changed nothing goes straight to the archive.
 
 At 105 columns the list and preview appear together. In a live chat at 90 columns
-or wider, its tools open beside it. **Ctrl-]** changes panes. Save and close
-editors before you merge or switch agents.
-See [workspace behavior](../../docs/operations.md#handoffs-and-workspace-tools)
+or wider, its diff opens beside it. **Ctrl-]** changes panes.
+See [handoffs](../../docs/operations.md#handoffs-and-the-diff)
 for remote routing and what carries across to another agent.
 
 ## Test

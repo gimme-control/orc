@@ -25,8 +25,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   require(env("ORC_WORKSPACE_SESSION", label) == label, "worker session mismatch");
   require(label.starts_with("orc-" + id + "-") && t.at("branch") == "orc/" + label && is_commit(t.at("base")),
           "invalid worktree identity");
-  require(tool == "path" || tool == "files" || tool == "search" || tool == "shell" || tool == "edit" || tool == "diff",
-          "choose path, files, search, shell, edit or diff");
+  require(tool == "path" || tool == "diff", "choose diff or path");
   const auto alias = env("ORC_ATTACH"), prefix = t.at("worker") + "=";
   string host;
   if (t.at("host") == "." && alias != "local")
@@ -54,24 +53,11 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   }
   unsetenv("ORC_WORKSPACE_SESSION");
   fs::current_path(tree);
-  if (tool == "diff") {
-    // Don't stage untracked files merely to make them visible during review.
-    const auto extra = git(tree, {"ls-files", "--others", "--exclude-standard"});
-    if (!extra.empty())
-      std::cout << "Untracked (contents excluded from diff)\n" << extra << std::endl;
-    return terminal({"git", "diff", "--no-ext-diff", t.at("base"), "--"});
-  }
-  if (tool == "shell")
-    return terminal({env("SHELL", "/bin/sh")});
-  if (tool == "edit")
-    return terminal({"sh", "-c", R"SH(set -f; exec ${VISUAL:-${EDITOR:-vi}} NOTES.md)SH"});
-  if (tool == "files")
-    return terminal({"sh", "-c", R"SH(set -f; if command -v yazi >/dev/null; then exec yazi; fi
-exec ${VISUAL:-${EDITOR:-vi}} .)SH"});
-  return terminal({"sh", "-c", R"SH(printf 'Search code > '
-IFS= read -r term && test -n "$term" || exit 0
-if command -v rg >/dev/null; then rg -n -- "$term"; else git grep -n -e "$term"; fi
-printf 'Press Enter to return '; read -r _)SH"});
+  // Don't stage untracked files merely to make them visible during review.
+  const auto extra = git(tree, {"ls-files", "--others", "--exclude-standard"});
+  if (!extra.empty())
+    std::cout << "Untracked (contents excluded from diff)\n" << extra << std::endl;
+  return terminal({"git", "diff", "--no-ext-diff", t.at("base"), "--"});
 }
 
 int join(const Client &c, const Row &t, bool watch) {

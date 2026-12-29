@@ -382,20 +382,19 @@ class Controls(unittest.TestCase):
         self.assertEqual(app.waiting(), 1)
         beep.assert_called_once()
 
-    def test_tools_open_for_the_chosen_chat_only(self):
+    def test_only_the_shown_keys_do_something(self):
         app = self.app
-        app.workspace = self.mock()
-        for keys, tool in (("d", "diff"), ("of", "files"), ("o/", "search"), ("ow", "edit"), ("ot", "shell")):
-            self.type(*keys)
-            app.workspace.assert_called_with(app.job(), tool)
-        app.merge = self.mock()
-        self.type("o", "m")  # not a tool, so nothing happens
-        app.merge.assert_not_called()
-        self.type("f", "/", "w", "t", "N", "T", "p", "r")
+        app.diff = self.mock()
+        self.type("d")
+        app.diff.assert_called_once_with(app.job())
+        app.background = self.mock()
+        self.type("o", "f", "/", "w", "t", "N", "T", "p", "r")
+        app.background.assert_not_called()
+        self.assertEqual((app.message, app.ask, app.box), ("", None, None))
         self.workers()
         self.type("n", *"dofwtNTpsr")
         self.assertEqual(app.box.text, "dofwtNTpsr")
-        self.assertEqual(app.workspace.call_count, 5)
+        app.diff.assert_called_once()
 
     def test_switching_stops_the_agent_and_picks_another(self):
         self.workers()
@@ -424,7 +423,7 @@ class Controls(unittest.TestCase):
             self.app.stop(self.app.job())
         self.app.tell.assert_called_once()  # nothing to stop
 
-    def test_workspace_next_to_chat_keeps_focus_on_the_selected_project(self):
+    def test_diff_next_to_chat_keeps_focus_on_the_selected_project(self):
         from unittest.mock import patch
         app = self.app
         app.scr.getmaxyx.return_value = (32, 135)
@@ -437,23 +436,17 @@ class Controls(unittest.TestCase):
             self.assertIn("%9", args)
             self.assertIn("workspace 1 diff --project a", args[-1])
             app.scr.getmaxyx.return_value = (24, 70)
-            self.type("o", "f")
+            app.diffs.clear()
+            self.type("d")
             self.assertEqual(tmux.call_args.args[0], "new-window")
 
-    def test_hidden_editor_returns_and_quit_requires_confirmation(self):
+    def test_an_open_diff_comes_back(self):
         from unittest.mock import patch
-        app = self.app
-        app.job()["branch"] = "orc/x"
+        self.app.job()["branch"] = "orc/x"
         with patch.object(orcspace, "tmux", return_value=self.mock(returncode=0, stdout="%5\n")) as tmux:
-            self.type("o", "w", "o", "w")
+            self.type("d", "d")
             self.assertEqual(tmux.call_args.args, ("select-window", "-t", "%5", ";", "select-pane", "-t", "%5"))
-            for key in ("m", "s"):
-                self.type(key)
-                self.assertIn("Save and close", app.message)
-            self.assertTrue(app.press("q"))
-            self.assertTrue(app.press("n"))
-            self.assertTrue(app.press("q"))
-            self.assertFalse(app.press("y"))
+            self.assertFalse(self.app.press("q"))
 
     def test_a_blocked_chat_is_a_question_not_an_idle_session(self):
         app = self.app
@@ -958,10 +951,7 @@ class Screen(unittest.TestCase):
         self.open((80, 24))
         self.see("enter read", "n new", "tab archive", "? keys", "q quit", "● online", "m merge", gone=("q back",))
         self.keys("Enter")
-        self.see("Report", "enter talk", "d diff", "o open", "s switch", "m merge", "e close", "q back", gone=("e stop",))
-        self.keys("o")
-        self.see("f files", "/ search", "w notes", "t shell", "esc back")
-        self.keys("Escape")
+        self.see("Report", "enter talk", "d diff", "s switch", "m merge", "e close", "q back", gone=("e stop",))
         self.keys("?")
         self.see("talk to its agent", "the archive, and back", gone=("Report",))
         self.keys("q")

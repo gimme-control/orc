@@ -314,11 +314,10 @@ def start():
 
 
 KEYS = [("n", "new chat"), ("enter", "open it and talk to its agent"), ("ctrl-q", "back to the list. The agent goes on"),
-        ("d", "diff: what it changed"), ("o", "open its files, search, notes or a shell"), ("ctrl-]", "switch panes beside a chat"),
+        ("d", "diff: what it changed"), ("ctrl-]", "switch between a chat and its diff"),
         ("s", "switch to another agent or model. The work carries over"), ("m", "merge into your branch"),
         ("e", "archive. Enter in the archive brings a chat back"), ("tab", "the archive, and back"),
         ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
-TOOLS = {"f": ("files", "files"), "/": ("search", "search"), "w": ("notes", "edit"), "t": ("shell", "shell")}
 APPROVALS = ["asks before risky steps", "keeps going without asking"]
 ENTER = "\r", curses.KEY_ENTER
 ERASE = "\x7f", "\b", curses.KEY_BACKSPACE
@@ -347,9 +346,8 @@ class App:
         self.wide, self.area = False, (0, 80)
         self.reading, self.scroll = False, 0  # the keys move the page of a job, not the list
         self.paper = None  # the lines of the page on the screen
-        self.menu = False  # the next key picks a tool
         self.gone = {}  # when you left each chat
-        self.tools = {}  # (session key, tool) to tmux pane, including hidden editors
+        self.diffs = {}  # their panes, by chat
         self.windows = {}  # the chats that are open behind the list
         self.known = cache.get("chats", {})  # of each chat its name, and what was last on its screen
         self.box, self.sending = None, set()  # what you are writing, and the drafts on their way
@@ -470,6 +468,7 @@ class App:
         self.turn(False)
         self.sel, self.touched = key, True
         self.arrange()
+
     def arrange(self):
         self.paper, self.threads = None, []
         for project, jobs in self.jobs.items():
@@ -496,6 +495,7 @@ class App:
 
     def job(self):
         return next((j for j in self.list if isinstance(j, dict) and self.key(j) == self.sel), None)
+
     @staticmethod
     def mark(job):
         """What there is to see: its question or result, or the last time the agent handed over to you."""
@@ -506,9 +506,11 @@ class App:
     def is_new(self, job):
         mark = self.mark(job)
         return bool(mark) and self.seen.get("/".join(self.key(job))) != mark
+
     def needs(self, job):
         """It waits for you. A chat does until you open it."""
         return job["status"] in NEEDS or self.is_new(job)
+
     def over(self, job):
         """It belongs in the archive."""
         return not self.needs(job) and (job["status"] == "completed" if kind(job) == "chat" else job["status"] not in BUSY)
@@ -517,6 +519,7 @@ class App:
         if self.is_new(job):
             self.seen["/".join(self.key(job))] = self.mark(job)
             save("seen.json", self.seen)
+
     def move(self, step):
         if not self.order:
             return
@@ -530,9 +533,11 @@ class App:
         self.reading = True
         self.saw(self.job())
         self.look_up(self.job())
+
     def leave(self):
         """Back to the list."""
         self.reading, self.scroll = False, 0
+
     def look_up(self, job):
         key, repo = self.key(job), self.projects[job["project"]]
         if key in self.details:
@@ -547,6 +552,7 @@ class App:
             self.background(lambda: {"changes": changes(orc(repo, "diff", *at))}, got)
         if job["status"] in ("failed", "lost") and kind(job) == "job":
             self.background(lambda: {"output": [plain(line) for line in orc(repo, "watch", *at, "--tail", "6000").split("\n")[-40:]]}, got)
+
     def settle(self):
         """Get what the page on the screen needs."""
         job = self.job()
@@ -723,11 +729,10 @@ class App:
                 yield from section("You" if you else j.get("agent") or "Agent", body)
         if task(j) and task(j) != title(j):
             yield from section("Your message" if chat else "Your task", task(j))
+
     def hints(self):
         """The keys that matter here. ? lists them all."""
         job, box = self.job(), self.box
-        if self.menu:
-            return [f"{key} {name}" for key, (name, _) in TOOLS.items()] + ["esc back"]
         if box and box.field != "text":
             return ["↑ ↓ change" + ", or type a name"*(box.field == "model"), "tab next", "enter " + box.verb, "esc later"]
         if box:
@@ -738,10 +743,11 @@ class App:
         status, chat = job["status"], kind(job) == "chat"
         can = ["enter " + ("answer" if status == "blocked" else "talk" if talks(job) or self.reading else "read")]
         if job.get("branch"):
-            can += ["d diff", "o open", "s switch"] + ["m merge"]*(chat or status == "review")
+            can += ["d diff", "s switch"] + ["m merge"]*(chat or status == "review")
         if not self.archive:
             can.append("e archive" if chat else "e stop" if status in BUSY else "e close")
         return can + ["? keys", "q back"] if self.reading else can + go
+
     def foot(self, h, w):
         """The last lines: what you write, what happened, and the keys."""
         light = "" if self.online is None else "● online" if self.online else "● offline"
@@ -816,28 +822,23 @@ class App:
 
     # The conversation with an agent, in a window that stays open when you come back
 
-    def workspace(self, job, tool):
-        """Use the actual worker tools. An interactive chat can stay visible beside them."""
+    def diff(self, job):
+        """What it changed so far. A chat can stay visible beside it."""
         if not job.get("branch"):
             self.message = "No checkout yet. Wait for the worker to start."
             return
         key = self.key(job)
-        pane = self.tools.pop((key, tool), None)
+        pane = self.diffs.pop(key, None)
         if pane and not tmux("select-window", "-t", pane, ";", "select-pane", "-t", pane).returncode:
-            self.tools[key, tool] = pane
+            self.diffs[key] = pane
             return
         if talks(job) and job.get("run_status") == "running" and key not in self.windows and self.scr.getmaxyx()[1] >= 90:
             self.attach(job)
         chat = self.windows.get(key)
-        if tool == "diff" and not chat and job["status"] == "review":
-            cmd = shlex.join([ORC, "diff", job["id"], "--project", job["project"]])
-        else:
-            cmd = shlex.join([ORC, "workspace", job["id"], tool, "--project", job["project"]])
+        command = ["diff", job["id"]] if not chat and job["status"] == "review" else ["workspace", job["id"], "diff"]
         # A short diff otherwise disappears as soon as Git exits.
-        pause = r"printf '\nPress Enter to return '; read -r _"
-        cmd += "; " + pause if tool == "diff" else " || { " + pause + "; }"
-        repo = self.projects[job["project"]]
-        args = ("-P", "-F", "#{pane_id}", "-c", repo, cmd)
+        cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
+        args = ("-P", "-F", "#{pane_id}", "-c", self.projects[job["project"]], cmd)
         if chat and self.scr.getmaxyx()[1] >= 90:
             p = tmux("select-window", "-t", chat["id"], ";", "split-window", "-h", "-b",
                      "-t", chat["pane"], *args)
@@ -846,20 +847,8 @@ class App:
         if p.returncode:
             self.message = clean(p.stderr).strip()
         else:
-            self.tools[key, tool] = p.stdout.strip()
+            self.diffs[key] = p.stdout.strip()
 
-    def open_tools(self):
-        if self.tools:
-            panes = tmux("list-panes", "-a", "-F", "#{pane_id}").stdout.splitlines()
-            self.tools = {k: p for k, p in self.tools.items() if p in panes}
-        return self.tools
-
-    def editing(self, job):
-        """A tool can have changes that are not saved."""
-        if any(key == self.key(job) and tool in ("edit", "files") for key, tool in self.open_tools()):
-            self.message = "Save and close the editor first. Press o, then w or f, to go back to it."
-            return True
-        return False
     def attach(self, job, *flags):
         key, project, command = self.key(job), job["project"], [ORC, "attach", job["id"], "--project", job["project"], *flags]
         self.gone[key] = time.time()  # look() goes on with this while you are there
@@ -898,6 +887,7 @@ class App:
             self.confirm(f"Stop {self.name(job)} and talk to its agent?", lambda: self.attach(job, "--yes"))
         else:
             self.confirm(f"Talk to the agent of {self.name(job)}?", lambda: self.attach(job))
+
     def look(self):
         """Keep the open chats at the size of the screen, and remember what they show."""
         self.looked = now = time.time()
@@ -943,6 +933,7 @@ class App:
         if status in BUSY or status == "completed":
             return WORDS.get(status, status)
         return "your turn" if self.is_new(job) else "stopped"
+
     def waiting(self):
         return sum(self.needs(j) for j in self.threads)
 
@@ -977,13 +968,12 @@ class App:
                 return
             time.sleep(.5)
         raise Failed(f"The agent of {self.name(job)} did not stop in time. Try again.")
+
     def confirm(self, question, yes):
         if not self.busy:  # one thing at a time
             self.ask = question, yes
 
     def merge(self, job):
-        if self.editing(job):
-            return
         repo, what, chat = self.projects[job["project"]], self.name(job), kind(job) == "chat"
         if not chat and job["status"] != "review":
             self.message = f"There is nothing to merge in {what}."
@@ -1000,6 +990,7 @@ class App:
             return bool(files)
         self.confirm(f"Merge {what} into {into}?" + " Its agent stops first."*live,
                      lambda: self.act("Merging...", job, work, self.saw if chat else self.finished, failed))
+
     def close(self, job):
         what, status = self.name(job), job["status"]
         if kind(job) == "chat":
@@ -1013,9 +1004,11 @@ class App:
         elif status in NEEDS:
             self.confirm(f"Close {what} without merging? Its branch stays.",
                          lambda: self.act("Closing...", job, lambda: self.tell(job, "close"), self.finished))
+
     @staticmethod
     def name(job):
         return f"{kind(job)} {job['id']}"
+
     def finished(self, job):
         """Merged or closed, so the cursor goes to the one that takes its place."""
         self.saw(job)
@@ -1176,14 +1169,13 @@ class App:
 
     def switch(self, job):
         """Go on with another agent or model, from the work that is saved."""
-        if self.editing(job):
-            return
         if job["status"] == "lost":
             self.message = "Its machine does not answer. Check it before you switch agents."
         elif not job.get("branch"):
             self.message = "It has not started yet."
         else:
             self.new(job)
+
     def new(self, source=None):
         project = source["project"] if source else self.here()
         self.load_workers(project)  # what is shown is brought up to date
@@ -1200,6 +1192,7 @@ class App:
             box.name = "Switch " + self.name(source)
             box.hint = "What next? The work and your first message carry over, the conversation does not."
         self.compose(box)
+
     def begin(self, text):
         box, project = self.box, self.box.project
         source, auto = box.source, box.auto
@@ -1225,6 +1218,7 @@ class App:
             self.show((project, number))
             self.attach(self.job())
         self.send(OPENING, ["chat", project, agent, machine, model, auto, commit, parent], work, started)
+
     def answer(self, job):
         """Its agent asked with orc block, and is paused until you answer."""
         project = job["project"]
@@ -1242,6 +1236,7 @@ class App:
             box.done = self.leave
         self.saw(job)
         self.compose(box)
+
     # Keys
 
     def press(self, c):
@@ -1251,8 +1246,6 @@ class App:
         if self.ask:
             (_, yes), self.ask = self.ask, None
             if c in ("y", "Y"):
-                if yes is None:
-                    return False
                 yes()
             return True
         self.message, self.touched, self.pressed = "", True, time.time()
@@ -1263,11 +1256,6 @@ class App:
             self.help = False
             return True
         job = self.job()
-        if self.menu:
-            self.menu = False
-            if job and c in TOOLS:
-                self.workspace(job, TOOLS[c][1])
-            return True
         half = max(1, self.scr.getmaxyx()[0]//2)
         steps = {"j": 1, curses.KEY_DOWN: 1, "k": -1, curses.KEY_UP: -1, " ": half, curses.KEY_NPAGE: half, "\x04": half,
                  curses.KEY_PPAGE: -half, "\x15": -half, "G": 10**6, curses.KEY_END: 10**6, "g": -10**6, curses.KEY_HOME: -10**6}
@@ -1284,9 +1272,7 @@ class App:
             elif self.reading:
                 self.leave()
             elif c in ("q", "\x03"):
-                if not self.open_tools():
-                    return False
-                self.confirm("Quit and close open workspace tools? Unsaved edits may be lost.", None)
+                return False
         elif c in ("\t", curses.KEY_BTAB):
             self.turn(not self.archive)
         elif c == "n":
@@ -1297,9 +1283,7 @@ class App:
         elif job and (c in ENTER or c in OPEN and not self.reading):
             self.enter(job)
         elif job and c == "d":
-            self.workspace(job, "diff")
-        elif job and c == "o":
-            self.menu = True
+            self.diff(job)
         elif job and (action := {"s": self.switch, "m": self.merge, "e": self.close}.get(c)):
             action(job)
         return True
