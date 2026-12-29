@@ -194,8 +194,9 @@ class Box:
         self.text, self.at, self.room = "", 0, 80
         self.about = ""  # what an answer is about
         self.done = lambda: None  # called when you are through with it
-        self.field = "text"  # or who, model, auto, project: what the keys change
+        self.field = "text"  # or who, model, auto, folder, project: what the keys change
         self.auto = False  # the agent does not stop for approvals
+        self.folder = False  # it works in the project folder, without a worktree
         self.source = None  # the chat that a new agent goes on with
 
     def edit(self, c):
@@ -319,6 +320,7 @@ KEYS = [("n", "new chat"), ("enter", "open it and talk to its agent"), ("ctrl-q"
         ("e", "archive. Enter in the archive brings a chat back"), ("tab", "the archive, and back"),
         ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
 APPROVALS = ["asks before risky steps", "keeps going without asking"]
+PLACES = ["own worktree", "your project folder"]
 ENTER = "\r", curses.KEY_ENTER
 ERASE = "\x7f", "\b", curses.KEY_BACKSPACE
 OPENING = "Opening..."
@@ -656,7 +658,7 @@ class App:
 
     def session_info(self, j, room):
         worker = j.get("worker") or next((tag[1:] for tag in j.get("tags", "").split(",") if tag.startswith("@")), "pending")
-        info = [j.get("agent") or "default", j.get("model") or "default model", worker, j.get("branch")]
+        info = [j.get("agent") or "default", j.get("model") or "default model", worker, "project folder" if j.get("worktree") == "0" else j.get("branch")]
         if j.get("auto") == "1":
             info.insert(3, "keeps going")
         if j.get("parent"):
@@ -745,8 +747,8 @@ class App:
             return go
         status, chat = job["status"], kind(job) == "chat"
         can = ["enter " + ("answer" if status == "blocked" else "talk" if talks(job) or self.reading else "read")]
-        if job.get("branch"):
-            can += ["d diff", "s switch"] + ["m merge"]*(chat or status == "review")
+        if job.get("run"):
+            can += ["d diff", "s switch"] + ["m merge"]*bool(job.get("branch") and (chat or status == "review"))
         if not self.archive:
             can.append("e archive" if chat else "e stop" if status in BUSY else "e close")
         return can + ["? keys", "q back"] if self.reading else can + go
@@ -822,12 +824,13 @@ class App:
             yield "model", self.box.pick[2] or "usual model", 0 if self.box.pick[2] else self.dim
             yield "auto", APPROVALS[self.box.auto], self.yellow if self.box.auto else self.dim
             yield "project", self.box.project, 0
+            yield "folder", PLACES[self.box.folder], self.yellow if self.box.folder else self.dim
 
     # The conversation with an agent, in a window that stays open when you come back
 
     def diff(self, job):
         """What it changed so far. A chat can stay visible beside it."""
-        if not job.get("branch"):
+        if not job.get("run"):
             self.message = "No checkout yet. Wait for the worker to start."
             return
         key = self.key(job)
@@ -838,7 +841,7 @@ class App:
         if talks(job) and job.get("run_status") == "running" and key not in self.windows and self.scr.getmaxyx()[1] >= 90:
             self.attach(job)
         chat = self.windows.get(key)
-        command = ["diff", job["id"]] if not chat and job["status"] in ("review", "completed") else ["workspace", job["id"], "diff"]
+        command = ["diff", job["id"]] if not chat and job["status"] in ("review", "completed") and job.get("branch") else ["workspace", job["id"], "diff"]
         # A short diff otherwise disappears as soon as Git exits.
         cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
         args = ("-P", "-F", "#{pane_id}", "-c", self.projects[job["project"]], cmd)
@@ -1028,7 +1031,7 @@ class App:
 
     def merge(self, job):
         repo, what, chat = self.projects[job["project"]], self.name(job), kind(job) == "chat"
-        if not chat and job["status"] != "review":
+        if not (job.get("branch") if chat else job["status"] == "review"):
             self.message = f"There is nothing to merge in {what}."
             return
         into = clean(git(repo, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() or "a detached HEAD")
@@ -1081,6 +1084,8 @@ class App:
     def where(self, project):
         """Where something new can go, as (agent, machine, online): the server first, and what is off last."""
         workers = sorted(self.workers.get(project, []), key=lambda w: w["state"] != "on-demand")
+        if self.box and self.box.folder:  # the server has no project folder
+            workers = [w for w in workers if w["state"] != "on-demand"]
         found = [(agent, w["name"], w["liveness"] == "online" or w["state"] == "on-demand") for w in workers for agent in w["agent"].split(",")]
         return sorted(found, key=lambda place: not place[2])
 
@@ -1101,6 +1106,8 @@ class App:
             return names, names.index(box.project)
         if box.field == "auto":
             return APPROVALS, int(box.auto)
+        if box.field == "folder":
+            return PLACES, int(box.folder)
         if box.field == "who":
             found = self.where(box.project)
             return [f"{agent} on {machine}" + ", offline"*(not online) for agent, machine, online in found], found.index(self.chosen()) if found else 0
@@ -1121,6 +1128,8 @@ class App:
             self.compose(box)
         elif box.field == "auto":
             box.auto = bool(to)
+        elif box.field == "folder":
+            box.folder = bool(to)
         elif box.field == "model":
             box.pick[2] = names[to] if to else ""
         elif names:
@@ -1153,6 +1162,7 @@ class App:
             fields.extend(("who", "model", "auto"))
             if not box.source and len(self.projects) > 1:
                 fields.append("project")
+            fields.append("folder")
         step = {curses.KEY_UP: -1, curses.KEY_LEFT: -1, curses.KEY_DOWN: 1, curses.KEY_RIGHT: 1}.get(c)
         if c in ("\x1b", "\x03"):
             self.keep()
@@ -1224,7 +1234,7 @@ class App:
         """Go on with another agent or model, from the work that is saved."""
         if job["status"] == "lost":
             self.message = "Its machine does not answer. Check it before you switch agents."
-        elif not job.get("branch"):
+        elif not job.get("run"):
             self.message = "It has not started yet."
         else:
             self.new(job)
@@ -1238,9 +1248,9 @@ class App:
             if old := next((k for k in (f"new/job/{project}", "new", "new-job") if k in self.drafts), None):
                 self.drafts[key] = {"text": self.drafts.pop(old).get("text", "")}
                 save("drafts.json", self.drafts)
-        box = Box(key, "New chat", "open", "What do you want to do? It starts from your last commit.", self.begin, project, self.picks["new"])
+        box = Box(key, "New chat", "open", "What do you want to do?", self.begin, project, self.picks["new"])
         if source:
-            box.source, box.auto = source, source.get("auto") == "1"
+            box.source, box.auto, box.folder = source, source.get("auto") == "1", source.get("worktree") == "0"
             box.pick = [source.get("agent", ""), source.get("worker", ""), source.get("model", "")]
             box.name = "Switch " + self.name(source)
             box.hint = "What next? The work and your first message carry over, the conversation does not."
@@ -1248,11 +1258,12 @@ class App:
 
     def begin(self, text):
         box, project = self.box, self.box.project
-        source, auto = box.source, box.auto
+        source, auto, folder = box.source, box.auto, box.folder
         parent = source["id"] if source else ""
         repo, place = self.projects[project], self.chosen()
         if project in self.workers and not (place and place[2]):
-            self.message = f"{place[1]} is offline." if place else "No machine is connected. Run orc init in this project."
+            self.message = f"{place[1]} is offline." if place else (
+                "No worker runs in your project folder. Run orc init --here in it." if folder else "No machine is connected. Run orc init in this project.")
             return
         agent, machine, model = *(place or ("", ""))[:2], box.pick[2]
         commit = git(repo, "rev-parse", "HEAD").stdout.strip()  # another commit makes it another request
@@ -1263,14 +1274,14 @@ class App:
             args += ["--from", parent] if parent else []
             for flag, value in (("--agent", agent), ("--machine", machine), ("--model", model)):
                 args += [flag, value] if value else []
-            return rows(repo, *args, *["--auto"]*auto, *(["--", text] if text else []))[0]["id"]
+            return rows(repo, *args, *["--auto"]*auto, *["--no-worktree"]*folder, *(["--", text] if text else []))[0]["id"]
         def started(number):
-            self.add(project, number, prompt=text, agent=agent, model=model, parent=parent, policy="chat", auto=str(int(auto)))
+            self.add(project, number, prompt=text, agent=agent, model=model, parent=parent, policy="chat", auto=str(int(auto)), worktree=str(int(not folder)))
             self.picks["models"][agent] = model
             self.remember()
             self.show((project, number))
             self.attach(self.job())
-        self.send(OPENING, ["chat", project, agent, machine, model, auto, commit, parent], work, started)
+        self.send(OPENING, ["chat", project, agent, machine, model, auto, folder, commit, parent], work, started)
 
     def answer(self, job):
         """Its agent asked with orc block, and is paused until you answer."""

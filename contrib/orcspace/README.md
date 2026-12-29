@@ -20,7 +20,7 @@ With the default location it can read previous Orcmail state without modifying i
 ## Everything is a chat
 
 Press **n**, type your message and press Enter. Tab goes to the agent and machine,
-the model, approvals, then the project if you have several. Type a custom model
+the model, approvals, the project if you have several, then its own worktree or your project folder. Type a custom model
 or use the arrows. Ctrl-j adds a new line, Ctrl-g opens your editor, Esc saves a
 draft for that project. **Ctrl-q** returns to the list and leaves the agent running.
 

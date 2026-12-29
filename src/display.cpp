@@ -1357,10 +1357,14 @@ const std::vector<Command> &commands() {
        "  --here    run jobs on this computer too, not only on the server\n"
        "  --local   do not use the server",
        "orc init"},
-      {"chat", "Start", "[MESSAGE]", "Talk to an agent, in its own worktree and branch",
-       "orc chat [--from ID] [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT] [--auto] [--request-id KEY] [MESSAGE]",
+      {"chat", "Start", "[MESSAGE]", "Talk to an agent, in its own worktree or in your project folder",
+       "orc chat [--from ID] [--agent NAME] [--model NAME] [--machine NAME] [--base COMMIT]\n"
+       "         [--auto] [--no-worktree] [--request-id KEY] [MESSAGE]",
        "  --from ID   new chat from saved work, prompt and report. No private harness transcript.\n"
        "  --auto      the agent goes on without asking you for approval, as far as it supports that\n"
+       "  --no-worktree\n"
+       "              work in the project folder itself, without a branch of its own to merge.\n"
+       "              Uses this computer unless --machine names another\n"
        "It stays until you close it. Leave with Ctrl-b d and return with orc attach ID, from any computer\n"
        "that uses the same server. An agent nobody talks to ends after an hour. The conversation stays.",
        "orc chat \"How does the parser work?\""},

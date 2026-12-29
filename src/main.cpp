@@ -245,6 +245,16 @@ int submit(Call &k) {
   p["private"] = o.flag("--private") ? "1" : "0";
   if (chat && o.flag("--auto"))
     p["auto"] = "1";
+  const bool folder = chat && o.flag("--no-worktree");
+  if (folder)
+    p["worktree"] = "0";
+  if (folder && p["machine"].empty() && hosted(k.c)) { // the server has no project folder
+    std::ifstream file(home / "name");
+    if (!std::getline(file, p["machine"])) {
+      const auto host = checked({"hostname", "-s"});
+      p["machine"] = host.substr(0, host.find('\n'));
+    }
+  }
   const bool handoff = chat && std::find(o.args.begin(), o.args.end(), "--from") != o.args.end();
   const auto from = handoff ? o.get("--from") : "";
   require(!handoff || !from.empty(), "expected a source ID for --from");
@@ -255,9 +265,9 @@ int submit(Call &k) {
     require(p["parent"].empty(), "--from chooses the parent");
     const auto source = k.c.ask("show", {{"id", from}}).at(0);
     require(source.at("run_status") != "running" && source.at("status") != "queued" &&
-                source.at("status") != "lost" && !source.at("branch").empty(),
+                source.at("status") != "lost" && !source.at("session").empty(),
             "finish or stop the session before switching agents");
-    require((hosted(k.c) && source.at("host") == ".") || has_ref("refs/heads/" + source.at("branch")),
+    require(source.at("branch").empty() || (hosted(k.c) && source.at("host") == ".") || has_ref("refs/heads/" + source.at("branch")),
             "source branch unavailable here, fetch the branch before switching agents");
     check_saved(source);
     const auto message = p["prompt"].empty() ? "Review the existing work and wait for instructions." : p["prompt"];
@@ -270,7 +280,7 @@ int submit(Call &k) {
     require(!found.code, "invalid base: " + base);
     p["base"] = found.out.substr(0, found.out.find('\n'));
   }
-  if (!k.machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
+  if (!folder && !k.machine && !exec({"git", "--no-optional-locks", "status", "--porcelain"}).out.empty())
     k.view.note = "Your changes that are not committed are not part of this job.";
   if (hosted(k.c))
     send_commit(k.c.project, p["base"]);

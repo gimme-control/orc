@@ -124,10 +124,11 @@ Rows exchange_ssh(const string &host, const string &project, const string &op, c
       require(rows.size() <= 1, "invalid claim response");
       if (!rows.empty()) {
         const auto &job = rows.front();
-        for (auto key : {"id", "run", "session", "branch", "base", "mail", "token"})
+        const bool folder = job.contains("worktree") && job.at("worktree") == "0"; // so it has no branch
+        for (auto key : {"id", "run", "session", "base", "mail", "token"})
           require(!job.at(key).empty(), "incomplete claim response");
         auto label = name(job.at("session"));
-        require(label.starts_with("orc-") && job.at("branch") == "orc/" + label, "invalid session");
+        require(label.starts_with("orc-") && job.at("branch") == (folder ? "" : "orc/" + label), "invalid session");
       }
     }
     if (op == "beat" || op == "finish")

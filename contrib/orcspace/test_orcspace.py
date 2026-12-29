@@ -178,6 +178,24 @@ class Controls(unittest.TestCase):
         self.assertEqual(self.app.job()["auto"], "1")
         self.assertNotIn("--auto", self.sent("n", *"x", "\r"))
 
+    def test_a_chat_can_be_in_the_project_folder(self):
+        self.workers()
+        self.app.workers["a"][0].update(state="free", liveness="online")
+        self.app.attach = self.mock()
+        sent = self.sent("n", *"x", *"\t"*5, orcspace.curses.KEY_DOWN, "\r")
+        self.assertEqual(sent[-3:], ["--no-worktree", "--", "x"])
+        self.assertNotIn("oracle", sent)  # the server has no such folder
+        job = self.app.job()
+        job.update(status="idle", run="1", branch="", agent="codex", worker="laptop")
+        self.assertIn("project folder", self.app.session_info(job, 200))
+        self.assertIn("d diff", self.app.hints())
+        self.assertNotIn("m merge", self.app.hints())
+        self.app.merge(job)
+        self.assertIsNone(self.app.ask)
+        self.app.stop = self.mock()
+        self.assertIn("--no-worktree", self.sent("s", "\r"))  # and stays there with another agent
+        self.assertNotIn("--no-worktree", self.sent("n", *"x", "\r"))
+
     def test_the_model_comes_from_those_you_used(self):
         app, (up, down) = self.app, (orcspace.curses.KEY_UP, orcspace.curses.KEY_DOWN)
         self.workers()
@@ -404,7 +422,7 @@ class Controls(unittest.TestCase):
         self.type("s")
         self.assertIsNone(app.box)
         source = app.job()
-        source.update(status="running", policy="chat", branch="orc/x", agent="codex", worker="oracle", auto="1")
+        source.update(status="running", policy="chat", branch="orc/x", run="1", agent="codex", worker="oracle", auto="1")
         sent = self.sent("s", *"Review the API", "\t", orcspace.curses.KEY_UP, "\r")
         app.stop.assert_called_once_with(source)
         self.assertEqual(sent[1], "chat")
@@ -428,7 +446,7 @@ class Controls(unittest.TestCase):
         from unittest.mock import patch
         app = self.app
         app.scr.getmaxyx.return_value = (32, 135)
-        app.job().update(policy="chat", branch="orc/x", worker="cloud")
+        app.job().update(policy="chat", branch="orc/x", run="1", worker="cloud")
         app.windows[app.sel] = {"id": "@2", "pane": "%9"}
         with patch.object(orcspace, "tmux", return_value=self.mock(returncode=0)) as tmux:
             self.type("d")
@@ -481,7 +499,7 @@ class Controls(unittest.TestCase):
 
     def test_an_open_diff_comes_back(self):
         from unittest.mock import patch
-        self.app.job()["branch"] = "orc/x"
+        self.app.job().update(branch="orc/x", run="1")
         with patch.object(orcspace, "tmux", return_value=self.mock(returncode=0, stdout="%5\n")) as tmux:
             self.type("d", "d")
             self.assertEqual(tmux.call_args.args, ("select-window", "-t", "%5", ";", "select-pane", "-t", "%5"))
@@ -904,6 +922,8 @@ class Screen(unittest.TestCase):
         self.see_row("New chat", "claude", "haiku", "asks before risky steps")
         self.keys("Tab", "Down")
         self.see_row("New chat", "haiku", "keeps going without asking")
+        self.keys("Tab")
+        self.see("own worktree   your project folder")
         self.keys("Tab")
         self.see("What do you want to do?", gone=("usual model",))
         self.write("Second")

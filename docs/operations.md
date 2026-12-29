@@ -46,6 +46,7 @@ orc close 42                # finish with it
 ```
 
 * An agent can copy to your clipboard if your terminal allows it (OSC 52), and so can anything else that runs in the chat.
+* `orc chat --no-worktree` works in your project folder itself. There is no branch and nothing to merge, and what happens to Git there is up to you and the agent. `orc workspace ID` shows what changed since it started. The server only has worktrees, so this runs on your computer, which needs a worker (`orc init --here`).
 * Ctrl-b then d leaves the agent running. `orc watch ID` only looks.
 * When you leave the agent itself, its changes are saved to the `orc/*` branch and the chat is `idle`. `attach` goes on with the same conversation and the same files.
 * An agent nobody talks to ends after an hour and is saved the same way. A chat takes no slot, has no deadline and never merges by itself. If its machine restarts, open it again.

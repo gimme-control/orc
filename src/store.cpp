@@ -147,6 +147,9 @@ void migrate(DB &db) {
     db.script("ALTER TABLE runs ADD COLUMN turn TEXT NOT NULL DEFAULT '';"
               "ALTER TABLE runs ADD COLUMN topic TEXT NOT NULL DEFAULT '';"
               "ALTER TABLE runs ADD COLUMN turned INTEGER");
+  // 0 for a chat in the project folder itself. Its run has no branch.
+  if (db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='worktree'").empty())
+    db.script("ALTER TABLE tasks ADD COLUMN worktree INTEGER NOT NULL DEFAULT 1");
   // Projects that share a database can each have a worker of the same name.
   if (db.query("SELECT 1 FROM pragma_table_info('workers') WHERE name='project' AND pk").empty()) {
     db.script("ALTER TABLE workers RENAME TO old_workers");
@@ -224,7 +227,7 @@ void model(const string &s) {
 }
 const string now = "CAST(strftime('%s','now') AS INTEGER)";
 const string view =
-    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,t.parent,t.auto,
+    R"SQL(SELECT t.id,t.project,t.prompt,t.status,t.memo,t.agent,t.tags,t.base,t.created,t.policy,t.submitted,t.model,t.parent,t.auto,t.worktree,
  r.id AS run,r.worker,r.branch,r.host,r.session,r.interactive,r.detail,r.status AS run_status,r.turn,r.topic,r.turned,
  (SELECT title FROM titles WHERE task=t.id) AS title
  FROM tasks t LEFT JOIN runs r ON r.id=t.current )SQL";
@@ -340,7 +343,7 @@ Rows claim(DB &db, Row &p, bool idle) {
   // A job that names no agent gets the first one here. Custom workers offer "default".
   const auto &offered = p.at("agent");
   p["first"] = ("," + offered + ",").find(",default,") == string::npos ? offered.substr(0, offered.find(',')) : "default";
-  auto jobs = q(R"SQL(SELECT id,prompt,base,CASE agent WHEN 'default' THEN :first ELSE agent END AS chosen,tags,policy,model,current,auto,say,onto
+  auto jobs = q(R"SQL(SELECT id,prompt,base,CASE agent WHEN 'default' THEN :first ELSE agent END AS chosen,tags,policy,model,current,auto,worktree,say,onto
  FROM tasks INDEXED BY queued_tasks
  WHERE project=:project AND status='queued' AND instr(','||:agent||',',','||chosen||',')>0
  AND CASE WHEN policy IN ('chat','open') THEN :chats ELSE :jobs END='1'
@@ -383,7 +386,7 @@ Rows claim(DB &db, Row &p, bool idle) {
       [0]["id"];
   string label = "orc-" + p["id"] + "-" + p["run"] + "-" + nonce().substr(0, 20);
   j["session"] = p["session"] = label;
-  j["branch"] = p["branch"] = "orc/" + label;
+  j["branch"] = p["branch"] = j["worktree"] == "0" ? "" : "orc/" + label;
   q("UPDATE runs SET branch=:branch,session=:session,actual_base=:base WHERE id=:run");
   q("UPDATE tasks SET status='running',current=:run WHERE id=:id");
   return jobs;
@@ -471,6 +474,9 @@ Rows assign(DB &db, Row &p, const string &project) {
   if (!chat || p["auto"].empty())
     p["auto"] = "0";
   number(p["auto"], 0, 1);
+  if (!chat || p["worktree"].empty())
+    p["worktree"] = "1";
+  number(p["worktree"], 0, 1);
   name(p.at("agent"));
   tags(p.at("tags"));
   model(p["model"]);
@@ -494,7 +500,7 @@ Rows assign(DB &db, Row &p, const string &project) {
   if (!p["request_id"].empty()) {
     name(p["request_id"]);
     auto old = q(R"SQL(SELECT t.id,t.status,
-      t.policy=:policy AND t.prompt=:prompt AND :agent IN ('default',t.agent) AND t.tags=:tags AND t.private=:private AND t.model=:model AND t.auto=CAST(:auto AS INTEGER)
+      t.policy=:policy AND t.prompt=:prompt AND :agent IN ('default',t.agent) AND t.tags=:tags AND t.private=:private AND t.model=:model AND t.auto=CAST(:auto AS INTEGER) AND t.worktree=CAST(:worktree AS INTEGER)
         AND coalesce(t.parent,0)=CAST(:parent AS INTEGER)
         AND r.original_base=:base AS same
       FROM requests r JOIN tasks t ON t.id=r.task
@@ -506,8 +512,8 @@ Rows assign(DB &db, Row &p, const string &project) {
       return old;
     }
   }
-  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model,parent,auto) "
-           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model,NULLIF(:parent,''),:auto) RETURNING id,status");
+  auto created = q("INSERT INTO tasks(private,project,prompt,agent,tags,base,policy,submitted,model,parent,auto,worktree) "
+           "VALUES(:private,:project,:prompt,:agent,:tags,:base,:policy,:base,:model,NULLIF(:parent,''),:auto,:worktree) RETURNING id,status");
   if (!p["request_id"].empty()) {
     p["id"] = created.front().at("id");
     q("INSERT INTO requests VALUES(:project,:request_id,:id,:base)");
