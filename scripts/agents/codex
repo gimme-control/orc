@@ -7,4 +7,6 @@ if [[ ${ORC_AUTO:-0} == 1 ]]; then how+=(--sandbox workspace-write --ask-for-app
 chat=(codex "${how[@]}" "${model[@]}" ${prompt:+"$prompt"})
 # Without an ID, the last conversation in this folder is the one.
 if [[ ${ORC_RESUME:-0} == 1 ]]; then chat=(codex resume "${how[@]}" "${model[@]}" "${session:---last}" ${prompt:+"$prompt"}); fi
+# Inside a tmux with its mouse off it does not ask for the wheel, so it must not know.
+chat=(env -u TMUX -u TMUX_PANE "${chat[@]}")
 credentials=.codex/auth.json login="codex login --device-auth"

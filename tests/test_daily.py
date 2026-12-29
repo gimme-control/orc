@@ -480,11 +480,12 @@ else:
         # The one that Codex starts by itself lives in the first chat, and the next chat waits for it and fails.
         script = 'model=() prompt=hi session=$1; source "$0"; printf "%s " "${chat[@]}"'
         file = Path(__file__).resolve().parents[1]/"scripts/agents/codex"
+        hidden = "env -u TMUX -u TMUX_PANE "  # or the wheel does nothing in a chat
         how = '--no-daemon -c tui.terminal_title=["activity","run-state","thread-title"]'
         for resume, session, command in (("0", "", f"codex {how} hi "), ("1", "", f"codex resume {how} --last hi "),
                                          ("1", "abc", f"codex resume {how} abc hi ")):
             self.assertEqual(subprocess.run(["bash", "-c", script, file, session], env={**self.env, "ORC_RESUME": resume},
-                                            capture_output=True, text=True, check=True).stdout, command)
+                                            capture_output=True, text=True, check=True).stdout, hidden + command)
 
     def test_01_network_drop_keeps_job(self):
         self.orc("run", "x", "--agent", "claude")
