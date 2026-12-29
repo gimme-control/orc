@@ -23,7 +23,7 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
   require(!t.at("session").empty(), "no worktree yet");
   const auto label = project_name(t.at("session"));
   require(env("ORC_WORKSPACE_SESSION", label) == label, "worker session mismatch");
-  require(label.starts_with("orc-" + id + "-") && t.at("branch") == "orc/" + label && is_commit(t.at("base")),
+  require(label.starts_with("orc-" + id + "-") && (t.at("branch").empty() || t.at("branch") == "orc/" + label) && is_commit(t.at("base")),
           "invalid worktree identity");
   require(tool == "path" || tool == "diff", "choose diff or path");
   const auto alias = env("ORC_ATTACH"), prefix = t.at("worker") + "=";
@@ -43,10 +43,13 @@ int workspace_tool(const Client &c, const Row &t, const string &tool, bool machi
       command.push_back("--json");
     return terminal(command);
   }
-  const auto tree = home / "runs" / label / "work";
-  require(!fs::is_symlink(tree) && fs::is_regular_file(tree / ".git"),
+  auto tree = home / "runs" / label / "work";
+  const bool folder = t.at("branch").empty(); // a chat without a worktree, see Attempt
+  if (string path; folder && std::getline(std::ifstream(home / "runs" / label / "folder"), path))
+    tree = path;
+  require(!fs::is_symlink(tree) && (folder ? fs::exists(tree / ".git") : fs::is_regular_file(tree / ".git")),
           "worktree unavailable on this machine, check orc show " + id + " or set ORC_ATTACH");
-  require(git(tree, {"symbolic-ref", "HEAD"}) == "refs/heads/" + t.at("branch"), "worktree branch changed");
+  require(folder || git(tree, {"symbolic-ref", "HEAD"}) == "refs/heads/" + t.at("branch"), "worktree branch changed");
   if (tool == "path") {
     std::cout << (machine ? json(Rows{{{"path", tree.string()}, {"worker", t.at("worker")}}}) : tree.string()) << '\n';
     return 0;
@@ -124,7 +127,7 @@ int join(const Client &c, const Row &t, bool watch) {
     now = c.ask("show", {{"id", id}}).at(0);
   }
   std::cout << (now.at("policy") == "chat" ? "Chat " : "Job ") << id << " is " << now.at("status")
-            << ". Its files are saved on " << now.at("branch") << ".\n";
+            << (now.at("branch").empty() ? "." : ". Its files are saved on " + now.at("branch") + ".") << '\n';
   return now.at("status") == "failed";
 }
 

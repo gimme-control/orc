@@ -123,6 +123,7 @@ struct Attempt {
   const Config &cfg;
   Row job;
   const bool open; // in a terminal, for a person
+  const bool folder; // in the project folder itself. What happens to Git there is up to the agent
   Client lease;
   fs::path dir, tree, log;
   std::atomic_bool cancelled = false;
@@ -139,8 +140,8 @@ struct Attempt {
   Outcome state = Outcome::Failed;
   string detail;
   Attempt(const Config &c, Row row)
-      : cfg(c), job(std::move(row)), open(job["interactive"] == "1"), lease(c.client),
-        dir(home / "runs" / job.at("session")), tree(dir / "work"), log(dir / "output") {
+      : cfg(c), job(std::move(row)), open(job["interactive"] == "1"), folder(job["worktree"] == "0"), lease(c.client),
+        dir(home / "runs" / job.at("session")), tree(folder ? fs::current_path() : dir / "work"), log(dir / "output") {
     lease.token = job.at("token");
     lease.worker = c.claim.at("worker");
   }
@@ -266,7 +267,8 @@ struct Attempt {
                      {"ORC_MAIL", job["mail"]},
                      {"ORC_CONNECT", cfg.mailbox},
                      {"ORC_PROMPT", prompt()},
-                     {"ORC_RUN", job["run"]}};
+                     {"ORC_RUN", job["run"]},
+                     {"ORC_RUN_DIR", dir.string()}};
 
     string label = job["session"];
     struct Session {
@@ -432,12 +434,19 @@ struct Attempt {
     collected = true;
   }
   void execute() {
-    checkout();
+    if (folder) {
+      require(cfg.save.empty(), "agents of this worker only get private copies, so it has no project folder");
+      require(!exec({"git", "rev-parse", "--verify", "--quiet", "HEAD"}).code,
+              "the project folder is not on this machine, choose another one with --machine");
+      std::ofstream(dir / "folder") << tree.string() << '\n';
+    } else
+      checkout();
     auto g = [&](Args a) { return git(tree, a); };
     start = g({"rev-parse", "HEAD"});
     if (!ready(true))
       return;
-    absorb();
+    if (!folder)
+      absorb();
     auto args = cfg.cmd;
     for (auto &a : args)
       if (a == "{prompt}")
@@ -456,6 +465,10 @@ struct Attempt {
     }
     if (!ready())
       return;
+    if (folder) {
+      state = Outcome::Completed;
+      return;
+    }
     detail = "prepare commit";
     collect();
     // An agent that committed its work itself still gets its report into Git.
@@ -495,7 +508,7 @@ struct Attempt {
   // Commit what an unfinished job left behind. The program is already gone, so
   // this must work without its cooperation and despite a cancelled run.
   void preserve(const string &why) {
-    if (!fs::exists(tree / ".git"))
+    if (folder || !fs::exists(tree / ".git"))
       return;
     std::atomic_bool expired = false;
     std::jthread timer([&](std::stop_token token) {
@@ -573,7 +586,7 @@ struct Attempt {
       require(i < 300, "the files of this run are in use");
       std::this_thread::sleep_for(100ms);
     }
-    for (auto old : {"argv", "done", "hold", "paused", "ready", "result", "stop"})
+    for (auto old : {"argv", "done", "hold", "kept", "paused", "ready", "result", "stop"})
       fs::remove(dir / old);
     if (open && fs::exists(log)) // of the job that is opened, and already sent
       offset = fs::file_size(log);
@@ -747,6 +760,9 @@ void tidy_archived(const Client &c, const fs::path &tool, std::map<string, Clock
     if (!std::regex_match(label, id, session) || !fs::exists(tree / ".git") || Clock::now() < later[label])
       continue;
     later[label] = Clock::now() + 1h; // for what cannot be archived soon, or not removed
+    std::error_code none;
+    if (const auto last = fs::last_write_time(run.path() / "kept", none); !none && fs::file_time_type::clock::now() - last < 1h)
+      continue; // a worker before this one looked already
     try {
       if (git(tree, common) != git(".", common))
         continue; // of another project
@@ -765,15 +781,13 @@ void tidy_archived(const Client &c, const fs::path &tool, std::map<string, Clock
         continue;
       }
       std::cerr << "worker: chat " << id[1] << " is archived, but its worktree stays: " << said.out << said.error << std::flush;
-      const auto at = said.out.find(": has ");
-      if (at == string::npos)
-        continue; // such as a program that still uses it
-      const auto why = said.out.substr(at + 2, said.out.find('\n', at) - at - 2);
-      std::ifstream file(run.path() / "kept");
-      if (string before; std::getline(file, before) && before == why)
-        continue; // it is known
-      c.ask("send", {{"id", id[1]}, {"body", "The worktree of this archived chat stays, because it " + why + "\n" + tree.string()}});
-      std::ofstream(run.path() / "kept") << why;
+      string before, why;
+      std::getline(std::ifstream(run.path() / "kept"), before);
+      if (const auto at = said.out.find(": has "); at != string::npos) // else such as a program that still uses it
+        why = said.out.substr(at + 2, said.out.find('\n', at) - at - 2);
+      if (!why.empty() && why != before)
+        c.ask("send", {{"id", id[1]}, {"body", "The worktree of this archived chat stays, because it " + why + "\n" + tree.string()}});
+      std::ofstream(run.path() / "kept") << (why.empty() ? before : why) << '\n';
     } catch (const std::exception &e) {
       later[label] = Clock::now() + 5min;
       std::cerr << "worker: cannot tidy chat " << id[1] << ": " << e.what() << std::endl;
@@ -978,6 +992,10 @@ void worker(Client c, Options o) {
       std::this_thread::sleep_for(100ms);
   }
   running.clear(); // waits for them
+  if (chats && tidy && drain && !quitting && !tool.empty()) { // on a server a timer starts it every minute
+    std::map<string, Clock::time_point> later;
+    tidy_archived(c, tool, later);
+  }
   if (delivery.joinable())
     delivery.join();
   require(!errors, "worker request failed");

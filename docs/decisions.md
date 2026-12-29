@@ -7,8 +7,19 @@ behind it without having to find the right machine and checkout myself.
 These decisions describe the intended experience. See [operations.md](operations.md)
 for current behavior.
 
+## Keep it small
+
+- Orc is a minimal orchestration layer, like Git: modular, composable, powerful
+  enough to shoot yourself in the foot. It is there so that working with agents is
+  not a slot machine. It is not there to hold hands.
+- Give options, not policies. Trust me and the agent to handle the rest. Do not add
+  limits, warnings or special cases for things that a session can work out itself.
+- Before adding something, ask if a flag, Git or the harness already does it.
+
 ## How I work
 
+- **Worktree or not.** I choose for each chat. A worktree is the default.
+  `--no-worktree` works in the project folder itself, with as many chats as I like.
 - **Flat delegation.** Agents report directly to me. I set priorities and make
   tradeoffs. No management agents or recursive delegation by default.
 - **A chat is the only primitive. There are no separate jobs.** I can discuss an
