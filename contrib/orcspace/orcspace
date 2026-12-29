@@ -297,7 +297,7 @@ def start():
     """Run orcspace in a tmux of its own, which is gone when you quit or close the terminal."""
     signal.signal(signal.SIGHUP, lambda *_: None)  # tmux ends by itself then, and we still clean up
     with tempfile.TemporaryDirectory(prefix="orcspace-") as tmp:
-        setup = """start-server ; set -g prefix None ; set -g status off ; set -g destroy-unattached on ; set -s escape-time 0
+        setup = """start-server ; set -s set-clipboard on ; set -g prefix None ; set -g status off ; set -g destroy-unattached on ; set -s escape-time 0
                    set -g default-shell /bin/sh ; set -g pane-active-border-style dim ; set -g default-terminal tmux-256color ; set -as terminal-features ,*:RGB
                    set -g pane-border-format " #[nodim,bold]#{@title}#[nobold,dim]#[align=right] #[nodim,fg=yellow]#{@mail}#[default,dim]ctrl-q back "
                    bind -n C-] select-pane -t :.+ ; bind -n C-q select-window -t :0 """
@@ -349,6 +349,8 @@ class App:
         self.gone = {}  # when you left each chat
         self.diffs = {}  # their panes, by chat
         self.windows = {}  # the chats that are open behind the list
+        self.peek = None  # or a window that only watches the selected chat, for the preview
+        self.rest = None, 0, 0  # a chat whose watching ended, when, and the last key before that
         self.known = cache.get("chats", {})  # of each chat its name, and what was last on its screen
         self.box, self.sending = None, set()  # what you are writing, and the drafts on their way
         self.message, self.ask, self.busy, self.help = "", None, "", False
@@ -670,8 +672,9 @@ class App:
         self.bar(w, f"{j['project']}  {j['id']}", self.state(j))
         if talks(j) and j["status"] not in NEEDS and (text := self.known.get("/".join(self.key(j)), {}).get("text")):
             text = "\n".join(text).rstrip().split("\n")
+            live = self.key(j) in self.windows or self.peek and self.peek["key"] == self.key(j) and self.peek["live"]
             for y, line in enumerate(text[-max(room, 1):], 2):
-                self.put(y, margin, clean(line), 0 if self.key(j) in self.windows else self.dim)
+                self.put(y, margin, clean(line), 0 if live else self.dim)
         else:
             if not self.paper or self.paper[0] != (self.sel, w):
                 self.paper = (self.sel, w), list(self.page(j, min(w - 2*margin, 100)))
@@ -835,7 +838,7 @@ class App:
         if talks(job) and job.get("run_status") == "running" and key not in self.windows and self.scr.getmaxyx()[1] >= 90:
             self.attach(job)
         chat = self.windows.get(key)
-        command = ["diff", job["id"]] if not chat and job["status"] == "review" else ["workspace", job["id"], "diff"]
+        command = ["diff", job["id"]] if not chat and job["status"] in ("review", "completed") else ["workspace", job["id"], "diff"]
         # A short diff otherwise disappears as soon as Git exits.
         cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
         args = ("-P", "-F", "#{pane_id}", "-c", self.projects[job["project"]], cmd)
@@ -852,6 +855,7 @@ class App:
     def attach(self, job, *flags):
         key, project, command = self.key(job), job["project"], [ORC, "attach", job["id"], "--project", job["project"], *flags]
         self.gone[key] = time.time()  # look() goes on with this while you are there
+        self.unwatch()  # the window you talk in shows the same
         if flags and (old := self.windows.pop(key, None)):  # its agent ended
             tmux("kill-window", "-t", old["id"])
         if key in self.windows and not tmux("select-window", "-t", self.windows[key]["id"],
@@ -888,9 +892,60 @@ class App:
         else:
             self.confirm(f"Talk to the agent of {self.name(job)}?", lambda: self.attach(job))
 
+    def watch(self):
+        """Keep the preview of the selected chat live, also when you did not open it. Watching starts no agent and sends no keys."""
+        job, now = self.job(), time.time()
+        key = self.key(job) if job else None
+        if self.peek and self.peek["key"] != key:
+            self.unwatch()
+        if (self.peek or not self.wide or not job or not talks(job) or job.get("run_status") != "running"
+                or key in self.windows or now - self.pressed < .4):
+            return
+        ended, when, pressed = self.rest
+        if ended == key and (now - when < 2*EVERY if pressed is None else pressed == self.pressed):
+            return
+        p = tmux("new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-c", self.projects[key[0]],
+                 shlex.join([ORC, "watch", key[1], "--project", key[0]]))
+        if not p.returncode:
+            window, pane = p.stdout.strip().split()
+            self.peek = dict(key=key, id=window, pane=pane, size="", text=[], here=now, live=False)
+
+    def unwatch(self):
+        if self.peek:
+            tmux("kill-window", "-t", self.peek["id"])
+            self.peek = None
+
+    def look_peek(self):
+        """What the watched chat shows now."""
+        chat, now = self.peek, time.time()
+        p = tmux("display", "-p", "-t", chat["pane"], "#{alternate_on} #{client_width} #{client_height}", ";", "capture-pane", "-p", "-t", chat["pane"])
+        if p.returncode:  # it ended, or orc could not reach it
+            self.peek, self.rest = None, (chat["key"], now, None)
+            return
+        state, *text = p.stdout.split("\n")
+        live, *size = state.split(" ")
+        text = [line.rstrip() for line in text[:-2]]
+        self.fit_window(chat, size)
+        if live == "1" and any(text):  # before that it shows how it connects
+            chat["live"] = True
+            self.known.setdefault("/".join(chat["key"]), {"name": ""})["text"] = text
+        if text != chat["text"]:
+            chat.update(text=text, here=now)
+        elif now - max(chat["here"], self.pressed) > AWAY:  # a watched agent counts as visited, so let it go
+            self.unwatch()
+            self.rest = chat["key"], now, self.pressed
+
+    @staticmethod
+    def fit_window(chat, size):
+        if size != chat["size"] and all(size):
+            chat["size"] = size  # one line more than the screen has, which hides the bar of the session's own tmux
+            tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
+
     def look(self):
         """Keep the open chats at the size of the screen, and remember what they show."""
         self.looked = now = time.time()
+        if self.peek:
+            self.look_peek()
         for key, chat in list(self.windows.items()):
             p = tmux("display", "-p", "-t", chat["pane"], "#{window_active} #{window_panes} #{client_width} #{client_height}",
                      ";", "capture-pane", "-p", "-t", chat["pane"])
@@ -901,9 +956,7 @@ class App:
             state, *text = p.stdout.split("\n")
             here, panes, *size = state.split(" ")
             text = [line.rstrip() for line in text[:-2]]  # the last line is the bar of the session's own tmux
-            if size != chat["size"] and all(size):
-                chat["size"] = size  # one line more than the screen has, which hides that bar
-                tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
+            self.fit_window(chat, size)
             if any(text):
                 known = self.known.setdefault("/".join(key), {"name": ""})
                 known.update(text=text, name=known["name"] or said_first(text))
@@ -1330,6 +1383,7 @@ class App:
             if now - self.looked >= .25:
                 self.look()
             self.settle()
+            self.watch()
             self.draw()
             ready, _, _ = select.select([0, self.wake_r], [], [], .1 if now - self.pressed < .4 else .3)
             if self.wake_r in ready:

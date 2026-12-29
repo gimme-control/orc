@@ -54,6 +54,8 @@ for current behavior.
 - Leaving the UI detaches. Idle agents can exit
   after the default hour. Reopen the same conversation using the harness's
   native resume support. Check interrupted work before retrying.
+- Archiving a chat removes its worktree once everything is saved on its branch,
+  merged or not. The branch and conversation stay, so the chat can be opened again.
 - When switching harnesses, continue from saved code and a short written
   handoff. Keep the original session available. Private native transcripts
   stay with their harness.

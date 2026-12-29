@@ -3,6 +3,7 @@
 # Orc's files, keys or tokens.
 #   isolated.sh PROGRAM ARGS...
 #   isolated.sh --save            bring its changes back to this worktree, whatever ended it
+#   isolated.sh --snapshot        print a Git tree of its files as they are now, and change nothing
 #
 # The copy and the agent's conversation stay, so that the session can be opened again.
 # maintenance.py removes a copy ORC_COPY_HOURS (default 72) after its last use, and only when
@@ -81,6 +82,29 @@ if [[ ${1:-} == --save ]]; then
   as_agent "orc-save-$label-patch" "$copy/work" git diff --binary --no-color --no-ext-diff --no-textconv \
     --src-prefix=a/ --dst-prefix=b/ "$saved" "$tree" > "$out/patch"
   [[ ! -s $out/patch ]] || git apply --index --whitespace=nowarn "$out/patch"
+  exit
+fi
+
+if [[ ${1:-} == --snapshot ]]; then
+  tmp=$(mktemp -d "$out/snapshot.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  saved=$(git rev-parse 'HEAD^{tree}')
+  # The agent goes on meanwhile, so leave its index and objects alone.
+  as_agent "orc-look-$label-$$" "$copy/work" bash -c '
+    set -e
+    index=$(git rev-parse --path-format=absolute --git-path index)
+    objects=$(git rev-parse --path-format=absolute --git-path objects)
+    tmp=$(mktemp -d); trap "rm -rf \"$tmp\"" EXIT
+    mkdir "$tmp/objects"
+    [[ ! -f $index ]] || cp "$index" "$tmp/index"
+    export GIT_INDEX_FILE=$tmp/index GIT_OBJECT_DIRECTORY=$tmp/objects GIT_ALTERNATE_OBJECT_DIRECTORIES=$objects
+    git add -A
+    git diff --cached --binary --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ "$1" --
+  ' _ "$saved" > "$tmp/patch"
+  export GIT_INDEX_FILE=$tmp/index
+  git read-tree HEAD
+  [[ ! -s $tmp/patch ]] || git apply --cached --whitespace=nowarn "$tmp/patch"
+  git write-tree
   exit
 fi
 

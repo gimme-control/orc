@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -439,6 +440,44 @@ class Controls(unittest.TestCase):
             app.diffs.clear()
             self.type("d")
             self.assertEqual(tmux.call_args.args[0], "new-window")
+
+    def test_only_the_selected_running_chat_is_watched(self):
+        from unittest.mock import patch
+        app = self.app
+        app.wide = True
+        for j in app.threads:
+            j.update(policy="chat", run_status="running")
+        app.arrange()
+        made = self.mock(returncode=0, stdout="@5 %5\n")
+        with patch.object(orcspace, "tmux", return_value=made) as tmux:
+            app.watch()
+            app.watch()
+            self.assertEqual([c.args[0] for c in tmux.call_args_list], ["new-window"])
+            app.move(1)
+            app.watch()
+            self.assertEqual([c.args[0] for c in tmux.call_args_list], ["new-window", "kill-window", "new-window"])
+            tmux.return_value = self.mock(returncode=0, stdout="1 80 24\n\n\n")
+            app.look_peek()
+            app.peek["here"] = 0  # nothing moved for long, so let it go until a key comes
+            app.look_peek()
+            self.assertIsNone(app.peek)
+            tmux.reset_mock()
+            app.watch()
+            tmux.assert_not_called()
+            app.pressed = time.time() - 1
+            tmux.return_value = made
+            app.watch()
+            self.assertIsNotNone(app.peek)
+            tmux.return_value = self.mock(returncode=1)  # orc cannot reach it, so do not try all the time
+            app.look_peek()
+            tmux.reset_mock()
+            app.watch()
+            tmux.assert_not_called()
+            app.unwatch()
+            app.rest = None, 0, 0
+            app.job()["run_status"] = "exited"
+            app.watch()
+            tmux.assert_not_called()
 
     def test_an_open_diff_comes_back(self):
         from unittest.mock import patch
@@ -1080,6 +1119,53 @@ class Screen(unittest.TestCase):
         self.see("LEFT 0")
         self.open((160, 30))
         self.see("1  What is this?", "open", "answer to What is this?")
+
+    def test_an_agent_can_copy_to_your_clipboard(self):
+        self.chats("echo READY; read -r; printf '\\033]52;c;Y29waWVkIHRleHQ=\\007'; read -r")
+        self.open()
+        self.tmux("set", "-s", "set-clipboard", "on")  # this tmux stands for your terminal
+        self.see("● online")
+        self.chat()
+        self.keys("Enter")
+        self.see("READY", seconds=20)
+        self.keys("Enter")
+        end = time.time() + 5
+        while (got := self.tmux("show-buffer", ok=None)) != "copied text" and time.time() < end:
+            time.sleep(.1)
+        self.assertEqual(got, "copied text")
+
+    def test_the_preview_is_live_without_opening_the_chat(self):
+        self.chats('for n in $(seq 1000); do echo "$ORC_PROMPT step $n."; sleep .2; done')
+        self.open((160, 30))
+        self.see("● online")
+        self.chat()
+        self.write("Count")
+        self.keys("Enter")
+        self.see("Count step 3.", seconds=20)
+        self.keys("C-q")
+        self.see("tab archive")
+        self.keys("q")
+        self.see("LEFT 0")
+        self.open((160, 30))  # knows only the last screen
+        def step():
+            return max(map(int, re.findall(r"Count step (\d+)\.", self.screen())), default=0)
+        self.see("Count step ")
+        old = step()
+        end = time.time() + 15
+        while step() < old + 40 and time.time() < end:
+            time.sleep(.1)
+        first = step()
+        self.assertGreaterEqual(first, old + 40)
+        time.sleep(2)
+        self.assertGreater(step(), first)
+        self.assertIn("watch 1 --project demo", (self.tmp/"calls").read_text())
+        self.keys("Enter")  # opens the chat itself, not the window that only watches
+        self.see("ctrl-q back", "Count step")
+        self.keys("C-q")
+        self.see("tab archive", "Count step")
+        self.keys("q")
+        self.see("LEFT 0")
+        self.assertEqual(self.rows("show", 1)[0]["status"], "running")
 
     def test_archive_a_chat_and_go_on_with_it(self):
         self.chats('echo READY; read -r')
