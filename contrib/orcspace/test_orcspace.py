@@ -1070,6 +1070,24 @@ class Screen(unittest.TestCase):
         self.see("Archive", gone=("BOX",))
         self.keys("Enter")
         self.see("BOX 90", "ctrl-q back")
+        self.keys("C-q")
+        self.see("Archive", gone=("BOX",))
+        self.keys("q")
+        self.see("LEFT 0")
+        # The same for a chat that is only watched
+        self.open((160, 30))
+        self.see("BOX 89", "┌" + "─"*87 + "┐", seconds=20)
+        # but not while someone has it open elsewhere
+        other = "tmux", "-L", self.tmp.name + "-other", "-f", "/dev/null"
+        self.addCleanup(lambda: self.sh(*other, "kill-server", ok=None))
+        self.sh(*other, "new-session", "-d", "-x", "140", "-y", "30", f"{ORC} attach 1 --project demo")
+        end = time.time() + 20
+        while "BOX 140" not in self.sh(*other, "capture-pane", "-p") and time.time() < end:
+            time.sleep(.1)
+        time.sleep(1.5)
+        s = self.sh(*other, "capture-pane", "-p")
+        self.assertIn("BOX 140", s)
+        self.assertIn("┌" + "─"*138 + "┐", s)
 
     def test_the_list_says_whose_turn_it_is(self):
         title = "printf '\\033]0;%s\\007' "

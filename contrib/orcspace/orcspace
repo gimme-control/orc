@@ -951,7 +951,11 @@ class App:
             self.rest = chat["key"], now, self.pressed
 
     @staticmethod
-    def fit_window(chat, size):
+    def fit_window(chat, size, behind=True):
+        """Give a chat the screen, or only the width of the preview while it is behind the list."""
+        if behind and all(size) and int(size[0]) >= WIDE:  # the agent itself fits its boxes and tables to it
+            _, room, margin = beside(int(size[0]))
+            size = [str(room - 2*margin), size[1]]
         if size != chat["size"] and all(size):
             chat["size"] = size  # one line more than the screen has, which hides the bar of the session's own tmux
             tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
@@ -971,17 +975,7 @@ class App:
             state, *text = p.stdout.split("\n")
             here, panes, *size = state.split(" ")
             text = [line.rstrip() for line in text[:-2]]  # the last line is the bar of the session's own tmux
-<<<<<<< HEAD
-            if all(size) and int(size[0]) >= WIDE and here != "1" and panes == "1":
-                # As wide as the preview, so the agent itself fits its boxes and tables to it
-                _, room, margin = beside(int(size[0]))
-                size[0] = str(room - 2*margin)
-            if size != chat["size"] and all(size):
-                chat["size"] = size  # one line more than the screen has, which hides that bar
-                tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
-=======
-            self.fit_window(chat, size)
->>>>>>> 4867c06b7ff1c264470863d05d537eb16f61f113
+            self.fit_window(chat, size, here != "1" and panes == "1")
             if any(text):
                 known = self.known.setdefault("/".join(key), {"name": ""})
                 known.update(text=text, name=known["name"] or said_first(text))
