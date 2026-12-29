@@ -59,7 +59,9 @@ talks to the agent. A job that changed nothing goes straight to the archive.
 
 At 105 columns the list and preview appear together. The preview of the selected
 chat is live while its agent runs, also when you have not opened it. It only watches,
-and lets go after 10 minutes without a change or a key. In a live chat at 90 columns
+and lets go after 10 minutes without a change or a key. A chat behind the list is as
+wide as the preview, so its agent fits boxes and tables to it, and gets the full
+screen back when you enter it. In a live chat at 90 columns
 or wider, its diff opens beside it. **Ctrl-]** changes panes.
 See [handoffs](../../docs/operations.md#handoffs-and-the-diff)
 for remote routing and what carries across to another agent.

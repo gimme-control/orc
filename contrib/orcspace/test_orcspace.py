@@ -1041,6 +1041,54 @@ class Screen(unittest.TestCase):
         self.keys("C-q")
         self.see("show the change", "open")
 
+    def test_a_chat_draws_itself_for_the_preview(self):
+        # An agent that draws a box as wide as its terminal, again at each resize
+        (self.tmp/"box.py").write_text(
+            "import os, signal, time\n"
+            "def draw(*_):\n"
+            "    w = os.get_terminal_size().columns\n"
+            "    print('\\x1b[2J\\x1b[H┌' + '─'*(w-2) + '┐\\r\\n│' + f'BOX {w}'.ljust(w-2) + '│\\r\\n└' + '─'*(w-2) + '┘', end='', flush=True)\n"
+            "signal.signal(signal.SIGWINCH, draw)\n"
+            "draw()\n"
+            "while True: time.sleep(1)\n")
+        self.chats(f"exec python3 {self.tmp}/box.py")
+        self.open((160, 30))
+        self.see("● online")
+        self.chat()
+        self.keys("Enter")
+        self.see("BOX 160", "ctrl-q back", seconds=20)
+        for size, preview in ((160, 89), (120, 65)):
+            self.tmux("resize-window", "-t", "m", "-x", size, "-y", 30)
+            self.see(f"BOX {size}", "ctrl-q back")
+            self.keys("C-q")
+            s = self.see(f"BOX {preview}", "┌" + "─"*(preview - 2) + "┐", "└" + "─"*(preview - 2) + "┘")
+            self.assertRegex(s, rf"│BOX {preview} +│")
+            self.keys("Enter")
+            self.see("┌" + "─"*(size - 2) + "┐", "ctrl-q back")
+        self.tmux("resize-window", "-t", "m", "-x", 90, "-y", 30)  # no preview, so nothing to fit
+        self.keys("C-q")
+        self.see("Archive", gone=("BOX",))
+        self.keys("Enter")
+        self.see("BOX 90", "ctrl-q back")
+        self.keys("C-q")
+        self.see("Archive", gone=("BOX",))
+        self.keys("q")
+        self.see("LEFT 0")
+        # The same for a chat that is only watched
+        self.open((160, 30))
+        self.see("BOX 89", "┌" + "─"*87 + "┐", seconds=20)
+        # but not while someone has it open elsewhere
+        other = "tmux", "-L", self.tmp.name + "-other", "-f", "/dev/null"
+        self.addCleanup(lambda: self.sh(*other, "kill-server", ok=None))
+        self.sh(*other, "new-session", "-d", "-x", "140", "-y", "30", f"{ORC} attach 1 --project demo")
+        end = time.time() + 20
+        while "BOX 140" not in self.sh(*other, "capture-pane", "-p") and time.time() < end:
+            time.sleep(.1)
+        time.sleep(1.5)
+        s = self.sh(*other, "capture-pane", "-p")
+        self.assertIn("BOX 140", s)
+        self.assertIn("┌" + "─"*138 + "┐", s)
+
     def test_the_list_says_whose_turn_it_is(self):
         title = "printf '\\033]0;%s\\007' "
         self.chats(f"printf '^W\\n^R\\n: (.+)$\\n' > ../title; {title}'W: The parser'; echo READY; read -r; {title}'R: The parser'; read -r; {title}'W: The parser'; "

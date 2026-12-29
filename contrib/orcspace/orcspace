@@ -328,6 +328,13 @@ OPEN = *ENTER, "\n", curses.KEY_RIGHT, "l"
 BACK = "q", "\x1b", "\x03", curses.KEY_LEFT, "h"
 
 
+def beside(w):
+    """On a screen of W columns, how many the list, the preview and each margin of the preview have."""
+    side = w*2//5
+    room = w - side - 1
+    return side, room, 1 if room < 60 else 3
+
+
 class App:
     def __init__(self):
         self.projects = projects()
@@ -584,13 +591,13 @@ class App:
                 self.put(y, 3, pad(k, 9), self.accent)
                 self.put(y, 12, what)
         elif self.wide:
-            side = w*2//5
+            side, right, _ = beside(w)
             self.area = 0, side
             self.draw_list(room, side - 1)
             for y in range(h - self.footer):
                 self.put(y, side - 1, "│", self.dim)
-            self.area = side + 1, w - side - 1
-            self.draw_job(room, w - side - 1)
+            self.area = side + 1, right
+            self.draw_job(room, right)
         elif self.reading:
             self.draw_job(room, w)
         else:
@@ -846,7 +853,7 @@ class App:
         cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
         args = ("-P", "-F", "#{pane_id}", "-c", self.projects[job["project"]], cmd)
         if chat and self.scr.getmaxyx()[1] >= 90:
-            p = tmux("select-window", "-t", chat["id"], ";", "split-window", "-h", "-b",
+            p = tmux(*self.full(chat), ";", "split-window", "-h", "-b",
                      "-t", chat["pane"], *args)
         else:
             p = tmux("new-window", *args)
@@ -855,14 +862,19 @@ class App:
         else:
             self.diffs[key] = p.stdout.strip()
 
+    def full(self, chat):
+        """Show a chat, which has the size of the screen again before you see it."""
+        h, w = self.scr.getmaxyx()
+        chat["size"] = [str(w), str(h)]
+        return "resize-window", "-t", chat["id"], "-x", str(w), "-y", str(h + 1), ";", "select-window", "-t", chat["id"]
+
     def attach(self, job, *flags):
         key, project, command = self.key(job), job["project"], [ORC, "attach", job["id"], "--project", job["project"], *flags]
         self.gone[key] = time.time()  # look() goes on with this while you are there
         self.unwatch()  # the window you talk in shows the same
         if flags and (old := self.windows.pop(key, None)):  # its agent ended
             tmux("kill-window", "-t", old["id"])
-        if key in self.windows and not tmux("select-window", "-t", self.windows[key]["id"],
-                                            ";", "select-pane", "-t", self.windows[key]["pane"]).returncode:
+        if key in self.windows and not tmux(*self.full(self.windows[key]), ";", "select-pane", "-t", self.windows[key]["pane"]).returncode:
             return
         run = shlex.join(command) + " || { printf '\\nPress Enter to go back '; read -r _; }"
         name = f"{project}  {job['id']}  {title(job)}".replace("#", "##") + " "  # a ; at the end would be another command
@@ -939,13 +951,17 @@ class App:
             self.rest = chat["key"], now, self.pressed
 
     @staticmethod
-    def fit_window(chat, size):
+    def fit_window(chat, size, behind=True):
+        """Give a chat the screen, or only the width of the preview while it is behind the list."""
+        if behind and all(size) and int(size[0]) >= WIDE:  # the agent itself fits its boxes and tables to it
+            _, room, margin = beside(int(size[0]))
+            size = [str(room - 2*margin), size[1]]
         if size != chat["size"] and all(size):
             chat["size"] = size  # one line more than the screen has, which hides the bar of the session's own tmux
             tmux("resize-window", "-t", chat["id"], "-x", size[0], "-y", str(int(size[1]) + 1))
 
     def look(self):
-        """Keep the open chats at the size of the screen, and remember what they show."""
+        """Keep the open chats at the size where they are seen, and remember what they show."""
         self.looked = now = time.time()
         if self.peek:
             self.look_peek()
@@ -959,7 +975,7 @@ class App:
             state, *text = p.stdout.split("\n")
             here, panes, *size = state.split(" ")
             text = [line.rstrip() for line in text[:-2]]  # the last line is the bar of the session's own tmux
-            self.fit_window(chat, size)
+            self.fit_window(chat, size, here != "1" and panes == "1")
             if any(text):
                 known = self.known.setdefault("/".join(key), {"name": ""})
                 known.update(text=text, name=known["name"] or said_first(text))
