@@ -64,6 +64,12 @@ and lets go after 10 minutes without a change or a key. A chat behind the list i
 wide as the preview, so its agent fits boxes and tables to it, and gets the full
 screen back when you enter it. In a live chat at 90 columns
 or wider, its diff opens beside it. **Ctrl-]** changes panes.
+
+**w** opens a lesson beside the chat: what its agent is doing and why that works, while it
+goes on. The lesson is a chat of its own in your project folder, so it is in the list, and
+**w** brings you back to it. It uses the same agent, on this computer, with
+[the learn skill](../learnharness), which you install once.
+
 See [handoffs](../../docs/operations.md#handoffs-and-the-diff)
 for remote routing and what carries across to another agent.
 
