@@ -194,8 +194,7 @@ class Box:
         self.text, self.at, self.room = "", 0, 80
         self.about = ""  # what an answer is about
         self.done = lambda: None  # called when you are through with it
-        self.picking = False  # the keys choose who does it, and where
-        self.before = None  # what esc goes back to
+        self.field = ""  # what the keys choose: agent, machine, folder or project. Else you write
         self.folder = False  # it works in the project folder, without a worktree
         self.source = None  # the chat that a new agent goes on with
 
@@ -319,7 +318,7 @@ KEYS = [("n", "new chat"), ("enter", "open it and talk to its agent"), ("ctrl-q"
         ("s", "switch to another agent. The work carries over"), ("m", "merge into your branch"),
         ("e", "archive. Enter in the archive brings a chat back"), ("tab", "the archive, and back"),
         ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
-PLACES = ["own worktree", "your project folder"]
+PLACES = ["own worktree", "project folder"]
 ENTER = "\r", curses.KEY_ENTER
 ERASE = "\x7f", "\b", curses.KEY_BACKSPACE
 OPENING = "Opening..."
@@ -663,7 +662,7 @@ class App:
 
     def session_info(self, j, room):
         worker = j.get("worker") or next((tag[1:] for tag in j.get("tags", "").split(",") if tag.startswith("@")), "pending")
-        info = [j.get("agent") or "default", j.get("model") or "default model", worker, "project folder" if j.get("worktree") == "0" else j.get("branch")]
+        info = [j.get("agent") or "default", j.get("model"), worker, "project folder" if j.get("worktree") == "0" else j.get("branch")]
         if j.get("auto") == "1":
             info.insert(3, "keeps going")
         if j.get("parent"):
@@ -743,9 +742,8 @@ class App:
     def hints(self):
         """The keys that matter here. ? lists them all."""
         job, box = self.job(), self.box
-        if box and box.picking:
-            several = not box.source and len(self.projects) > 1
-            return ["↑↓ agent", "←→ folder"] + ["^p project"]*several + ["enter ok", "esc cancel"]
+        if box and box.field:
+            return ["←→ " + box.field, "tab next", "enter " + box.verb, "esc back to your text"]
         if box:
             return ["enter " + box.verb, "^j new line", "^g editor", "esc later"]
         go = ["n new", "tab chats" if self.archive else "tab archive", "? keys", "q quit"]
@@ -790,8 +788,6 @@ class App:
     def draw_box(self, end, w):
         """What you write and where it goes, above line END. Returns how many lines that takes."""
         box, room = self.box, max(1, end//2 - 2)
-        if box.picking:
-            return self.draw_picker(end, w)
         box.room = max(1, w - 3)
         rows = list(places(box.text, box.room))
         at = max(n for n, row in enumerate(rows) if row[0] <= box.at)
@@ -799,50 +795,42 @@ class App:
         shown = rows[first:first + room]
         y, x = end - len(shown), 1
         self.put(y - 2, 0, "─"*w, self.dim)
-        for text, attr in self.goes():
-            self.put(y - 1, x, text, attr)
+        for text, attr in self.goes(w - 1):
+            self.put(y - 1, x - 1, f" {text} ", attr)
             x += width(text) + 3
         for n, (a, b) in enumerate(shown):
             self.put(y + n, 1, box.text[a:b])
         if not box.text:
             self.put(y, 1, box.hint, self.dim)
-        self.cursor = y + at - first, 1 + width(box.text[rows[at][0]:box.at])
+        if not box.field:
+            self.cursor = y + at - first, 1 + width(box.text[rows[at][0]:box.at])
         return len(shown) + 2
 
-    def draw_picker(self, end, w):
-        """The agents to choose from, and where the work goes."""
-        box, found = self.box, self.where(self.box.project)
-        now = found.index(self.chosen()) if found else 0
-        under = [f"folder: {PLACES[box.folder]}   ← → to use {PLACES[not box.folder]}"]
-        if not box.source and len(self.projects) > 1:
-            under.append(f"project: {box.project}   ^p for the next one")
-        room = max(1, min(len(found), end - len(under) - 3))
-        first = max(0, now - room + 1)
-        y = end - len(under) - 1 - room
-        self.put(y - 1, 0, "─"*w, self.dim)
-        wide = max((width(agent) for agent, _, _ in found), default=0) + 3
-        for n, (agent, machine, online) in enumerate(found[first:first + room], first):
-            text = ("› " if n == now else "  ") + agent + " "*(wide - width(agent)) + machine + "   (offline)"*(not online)
-            self.put(y + n - first, 1, text, self.accent | curses.A_BOLD if n == now else 0 if online else self.dim)
-        if not found:
-            self.put(y, 1, "No machine for this folder.", self.red)
-        for n, text in enumerate(under):
-            self.put(end - len(under) + n, 1, text, self.yellow if n == 0 and box.folder else self.dim)
-        self.cursor = y + now - first, 1
-        return len(under) + room + 2
-
-    def goes(self):
-        """The line above your text, as (text, color)."""
-        yield self.box.name, self.accent | curses.A_BOLD
-        if self.box.about:
-            yield self.box.about, 0
-        if self.box.project:
-            agent, machine, online = self.chosen() or ("usual agent", "the server", True)
-            yield f"{agent} on {machine}" + ", offline"*(not online), 0 if online else self.red
-            yield PLACES[self.box.folder], self.yellow if self.box.folder else self.dim
-            if len(self.projects) > 1:
-                yield self.box.project, 0
-            yield "tab change", self.dim
+    def goes(self, room):
+        """The line above your text, as (text, color). What you are choosing shows all it can be."""
+        box, place = self.box, self.chosen() if self.box.project else None
+        parts = [(0, box.name, self.accent | curses.A_BOLD)]  # what matters least has the highest number
+        if box.about:
+            parts.append((0, box.about, 0))
+        off = {machine for agent, machine, online in self.where(box.project) if place and agent == place[0] and not online}
+        if box.project and not place:
+            known = box.project in self.workers
+            parts.append((1, "no machine for this" if known else "usual agent", self.red if known else self.dim))
+        fields = list(self.fields())
+        for n, (name, values, now) in enumerate(fields):
+            for value in values:
+                far = abs(values.index(value) - values.index(now))
+                text = value + " (offline)"*(name == "machine" and value in off)
+                color = self.red if text != value else self.yellow if value == PLACES[1] else 0
+                if name == box.field:
+                    parts.append((far if far < 3 else 50 + far, text, color | curses.A_REVERSE*(not far)))
+                elif not far and (name != "project" or len(self.projects) > 1):
+                    parts.append((10 + n, text, color | self.dim*bool(box.field)))
+        if not box.field and any(len(values) > 1 for _, values, _ in fields):
+            parts.append((99, "tab change", self.dim))
+        while sum(width(text) + 3 for _, text, _ in parts) > room and max(parts)[0]:
+            parts.remove(max(parts))
+        return [(text, color) for _, text, color in parts]
 
     # The conversation with an agent, in a window that stays open when you come back
 
@@ -1117,14 +1105,37 @@ class App:
         return sorted(found, key=lambda place: not place[2])
 
     def chosen(self):
-        found = self.where(self.box.project)
-        return next((place for place in found if [*place[:2]] == self.box.pick[:2]), found[0] if found else None)
+        """The agent and machine you picked, or what is closest to it here: the agent matters more."""
+        agent, machine = self.box.pick
+        return min(self.where(self.box.project), key=lambda place: (place[0] != agent, place[1] != machine), default=None)
 
-    def pick(self, step):
-        found = self.where(self.box.project)
-        if found:
-            to = (found.index(self.chosen()) + step) % len(found)
-            self.box.pick[:] = found[to][:2]
+    def fields(self):
+        """What you can choose for something new, as (name, values, the one it is now)."""
+        box, place = self.box, self.chosen() if self.box.project else None
+        if place:
+            found = self.where(box.project)
+            yield "agent", list(dict.fromkeys(agent for agent, _, _ in found)), place[0]
+            yield "machine", [machine for agent, machine, _ in found if agent == place[0]], place[1]
+        if box.project:
+            here = box.folder or any(w["state"] != "on-demand" for w in self.workers.get(box.project, []))
+            yield "folder", PLACES[:1 + here], PLACES[box.folder]
+            yield "project", [box.project] if box.source else sorted(self.projects), box.project
+
+    def change(self, step):
+        """The next value of the field you are in."""
+        box, place = self.box, self.chosen()
+        for name, values, now in list(self.fields()):
+            if name != box.field:
+                continue
+            to = values[(values.index(now) + step) % len(values)]
+            if name == "agent":
+                box.pick[0] = to  # the machine you picked stays, for the agents that it has
+            elif name == "machine":
+                box.pick[:] = place[0], to
+            elif name == "folder":
+                box.folder = to == PLACES[1]
+            else:
+                self.move_to(to)
 
     def move_to(self, project):
         """Something new goes to another project, and so does what you wrote."""
@@ -1134,6 +1145,7 @@ class App:
         self.keep()
         previous = box.key
         box.project = project
+        self.load_workers(project)  # what is known about its machines can be old
         box.key = f"new/chat/{project}"
         if box.text.strip() and not self.drafts.get(box.key, {}).get("text") and box.key not in self.sending:
             self.drafts[box.key] = self.drafts.pop(previous)
@@ -1157,9 +1169,9 @@ class App:
     def write(self, c):
         """A key for the box."""
         box = self.box
-        if box.picking:
-            self.choose(c)
-        elif c in ("\x1b", "\x03"):
+        if box.field and self.choose(c):
+            return
+        if c in ("\x1b", "\x03"):
             self.keep()
             self.box = None
             box.done()
@@ -1167,33 +1179,25 @@ class App:
             if box.text.strip() or box.project:
                 box.send(box.text.strip())
         elif c in ("\t", curses.KEY_BTAB):
-            if box.project:
-                box.picking, box.before = True, (list(box.pick), box.folder, box.project)
+            self.choose(c)
         elif c == "\x07":
             self.editor()
         else:
             box.edit(c)
 
     def choose(self, c):
-        """A key for the list of agents."""
+        """A key for the line above your text. Returns whether it was one. All others go on with the text."""
         box = self.box
-        if c in (curses.KEY_UP, curses.KEY_DOWN):
-            self.pick(1 if c == curses.KEY_DOWN else -1)
-        elif c in (curses.KEY_LEFT, curses.KEY_RIGHT):
-            box.folder = not box.folder
-        elif c == "\x10" and not box.source:  # Ctrl-p
-            names = sorted(self.projects)
-            self.move_to(names[(names.index(box.project) + 1) % len(names)])
-        elif c in ("\x1b", "\x03"):
-            pick, box.folder, project = box.before
-            box.pick[:] = pick
-            self.move_to(project)
-            box.picking = False
-        elif c in ENTER or c in ("\t", curses.KEY_BTAB):
-            box.picking = False
-        elif isinstance(c, str) and (c.isprintable() or len(c) > 1):  # so you want to write
-            box.picking = False
-            box.edit(c)
+        if c in ("\t", curses.KEY_BTAB):
+            stops = ["", *(name for name, values, _ in self.fields() if len(values) > 1)]
+            at = stops.index(box.field) if box.field in stops else 0
+            box.field = stops[(at + (1 if c == "\t" else -1)) % len(stops)]
+        elif c in (curses.KEY_LEFT, curses.KEY_UP, curses.KEY_RIGHT, curses.KEY_DOWN):
+            self.change(-1 if c in (curses.KEY_LEFT, curses.KEY_UP) else 1)
+        else:
+            box.field = ""
+            return c in ("\x1b", "\x03")
+        return True
 
     def editor(self):
         """Your own editor, over the screen. What you save comes back to the box."""
@@ -1264,6 +1268,8 @@ class App:
             box.name = "Switch " + self.name(source)
             box.hint = "What next? The work and your first message carry over, the conversation does not."
         self.compose(box)
+        if source and any(name == "agent" and len(values) > 1 for name, values, _ in self.fields()):
+            box.field = "agent"  # that is what you came for, and you can still just write
 
     def begin(self, text):
         box, project = self.box, self.box.project

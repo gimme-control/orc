@@ -160,29 +160,59 @@ class Controls(unittest.TestCase):
     def test_a_new_chat_goes_where_you_say(self):
         self.workers()
         self.app.attach = self.mock()
-        down, up = orcspace.curses.KEY_DOWN, orcspace.curses.KEY_UP
+        right = orcspace.curses.KEY_RIGHT
         self.assertEqual(self.sent("n", *"do it", "\r"), ["/a", "chat", "--project", "a", "--request-id", "--agent", "claude",
                                                           "--machine", "oracle", "--", "do it"])
-        self.assertEqual(self.sent("n", *"more", "\t", down, "\r", "\r")[5:], ["--agent", "codex", "--machine", "oracle", "--", "more"])
+        self.assertEqual(self.sent("n", *"more", "\t", right, "\r")[5:], ["--agent", "codex", "--machine", "oracle", "--", "more"])
         self.assertEqual(self.sent("n", *"x", "\r")[6:9], ["codex", "--machine", "oracle"])  # the last choice stays
-        self.assertEqual(self.sent("n", *"x", "\t", "\x10", "\r", "\r")[:4], ["/b", "chat", "--project", "b"])
+        self.assertEqual(self.sent("n", *"x", orcspace.curses.KEY_BTAB, right, "\r")[:4], ["/b", "chat", "--project", "b"])
         self.assertEqual([j["id"] for j in self.app.jobs["b"]], ["1", "3"])  # it shows at once
         self.assertEqual(self.app.sel, ("b", "3"))
 
-    def test_esc_leaves_the_choices_as_they_were(self):
+    def test_the_line_above_your_text_is_where_you_choose(self):
         self.workers()
-        down, left = orcspace.curses.KEY_DOWN, orcspace.curses.KEY_LEFT
-        self.type("n", "x", "\t", down, left, "\x10", "\x1b")
+        self.app.accent = self.app.yellow = self.app.red = self.app.dim = 0
+        right, left, back = orcspace.curses.KEY_RIGHT, orcspace.curses.KEY_LEFT, orcspace.curses.KEY_BTAB
+        line = lambda room=200: [text for text, _ in self.app.goes(room)]
+        self.type("n", "x")
         box = self.app.box
-        self.assertEqual((box.picking, box.project, box.folder, box.text, self.app.chosen()[:2]), (False, "a", False, "x", ("claude", "oracle")))
-        self.type("\t", down, "y")  # typing keeps the choice and goes on with your text
-        self.assertEqual((box.picking, box.text, self.app.chosen()[0]), (False, "xy", "codex"))
+        self.assertEqual(line(), ["New chat", "claude", "oracle", "own worktree", "a", "tab change"])
+        self.type("\t")
+        self.assertEqual((box.field, line()), ("agent", ["New chat", "claude", "codex", "oracle", "own worktree", "a"]))
+        self.type("\t")
+        self.assertEqual((box.field, line()[2:4]), ("machine", ["oracle", "desk (offline)"]))
+        self.type("\t", right)
+        self.assertEqual((box.field, box.folder), ("folder", True))
+        self.type("\t", left)
+        self.assertEqual((box.field, box.project), ("project", "b"))
+        self.app.load_workers.assert_called_with("b")  # what is known about its machines can be old
+        self.type("\t")
+        self.assertEqual(box.field, "")
+        self.type(back)
+        self.assertEqual(box.field, "project")
+        self.type("\x1b")  # back to your text, which is still there
+        self.assertEqual((self.app.box, box.field), (box, ""))
+        self.type("\t", "\t", "y")  # so does typing
+        self.assertEqual((box.field, box.text), ("", "xy"))
+        self.type(back)
+        self.assertEqual(line(1), ["New chat", "b"])  # in a small window, what you are choosing is the last to go
+
+    def test_another_folder_or_agent_does_not_change_the_rest(self):
+        self.workers()
+        right, left = orcspace.curses.KEY_RIGHT, orcspace.curses.KEY_LEFT
+        self.app.workers["a"][0].update(state="free", liveness="online")  # desk has claude, laptop has codex
+        self.type("n", "\t", right)
+        self.assertEqual(self.app.chosen()[:2], ("codex", "oracle"))
+        self.type("\t", "\t", right)
+        self.assertEqual(self.app.chosen()[:2], ("codex", "laptop"))  # not claude, which is first in the list
+        self.type(left)
+        self.assertEqual(self.app.chosen()[:2], ("codex", "oracle"))
 
     def test_a_chat_can_be_in_the_project_folder(self):
         self.workers()
         self.app.workers["a"][0].update(state="free", liveness="online")
         self.app.attach = self.mock()
-        sent = self.sent("n", *"x", "\t", orcspace.curses.KEY_RIGHT, "\r", "\r")
+        sent = self.sent("n", *"x", "\t", "\t", "\t", orcspace.curses.KEY_RIGHT, "\r")
         self.assertEqual(sent[-3:], ["--no-worktree", "--", "x"])
         self.assertNotIn("oracle", sent)  # the server has no such folder
         job = self.app.job()
@@ -213,7 +243,7 @@ class Controls(unittest.TestCase):
 
     def test_a_chat_needs_a_machine_that_is_on(self):
         self.workers()
-        self.assertIsNone(self.sent("n", "\t", orcspace.curses.KEY_UP, "\r", "\r"))
+        self.assertIsNone(self.sent("n", "\t", "\t", orcspace.curses.KEY_LEFT, "\r"))
         self.assertIn("desk is offline", self.app.message)
         self.assertTrue(self.app.box)
         self.type("\x1b")
@@ -249,7 +279,7 @@ class Controls(unittest.TestCase):
 
     def test_switching_project_before_typing_saves_in_the_destination(self):
         self.workers()
-        self.type("n", "\t", "\x10", "\r", "beta", "\x1b", "n")
+        self.type("n", orcspace.curses.KEY_BTAB, orcspace.curses.KEY_RIGHT, "beta", "\x1b", "n")
         self.assertEqual(self.app.box.text, "")
         self.type("\x1b", "j", "n")
         self.assertEqual(self.app.box.text, "beta")
@@ -384,7 +414,7 @@ class Controls(unittest.TestCase):
         self.assertIsNone(app.box)
         source = app.job()
         source.update(status="running", policy="chat", branch="orc/x", run="1", agent="codex", worker="oracle", auto="1")
-        sent = self.sent("s", *"Review the API", "\t", orcspace.curses.KEY_UP, "\r", "\r")
+        sent = self.sent("s", orcspace.curses.KEY_LEFT, *"Review the API", "\r")
         app.stop.assert_called_once_with(source)
         self.assertEqual(sent[1], "chat")
         self.assertEqual(sent[sent.index("--from")+1], "1")
@@ -751,7 +781,7 @@ class Screen(unittest.TestCase):
         self.keys("g")
         for size in (80, 90, 104, 105, 120, 160):
             self.tmux("resize-window", "-t", "m", "-x", size, "-y", 24)
-            self.see("orc/orc-1-", "default model")
+            self.see("orc/orc-1-", gone=("default model",))
         self.keys("j", "d")
         self.see("+beta", "Press Enter", gone=("+alpha",))
         self.keys("Enter", "k", "d")
@@ -877,15 +907,12 @@ class Screen(unittest.TestCase):
         self.open()
         self.see("First", "● online")
         self.keys("n")
-        self.see("New chat   claude on laptop   own worktree   tab change")
-        self.keys("Tab")
-        self.see("› claude   laptop", "folder: own worktree", "enter ok")
-        self.keys("Right")
-        self.see("folder: your project folder")
-        self.keys("Left")
-        self.see("folder: own worktree")
-        self.keys("Enter")
-        self.see("What do you want to do?", gone=("folder:",))
+        self.see("New chat   claude   laptop   own worktree   tab change")
+        self.keys("Tab", "Tab")
+        self.see("New chat   claude   laptop   own worktree   project folder", "What do you want to do?", "←→ folder", gone=("tab change",))
+        self.keys("Right", "Escape")
+        self.see("New chat   claude   laptop   project folder   tab change", "What do you want to do?")
+        self.keys("BTab", "Left")
         self.write("Second")
         self.keys("C-j", "C-j")
         self.write("part")
@@ -1088,7 +1115,7 @@ class Screen(unittest.TestCase):
         self.keys("C-q")
         self.see("s switch")
         self.keys("s")
-        self.see("Switch chat 1", "claude on laptop", "carry over")
+        self.see("Switch chat 1   claude   laptop   own worktree", "carry over", "enter open   ^j new line")
         self.write("Finish it")
         self.keys("Enter")
         self.see("GOT work", "demo  2  Finish it", seconds=30)
@@ -1100,7 +1127,7 @@ class Screen(unittest.TestCase):
         self.open()
         self.see("Nothing waits for you", "● online")
         self.chat()
-        self.see("New chat   claude on laptop", "enter open")
+        self.see("New chat   claude   laptop", "enter open")
         self.write("why? #(touch pwned) %H #[reverse]")
         self.keys("Enter")
         s = self.see("CHATTING why?", "demo  1  why? #(touch pwned) %H #[reverse]", "ctrl-q back", seconds=20)
@@ -1337,7 +1364,7 @@ class Screen(unittest.TestCase):
         self.assertLess(time.time() - start, .8)
         start = time.time()
         self.keys("n")
-        self.see("New chat   claude on")
+        self.see("New chat   claude ")
         self.assertLess(time.time() - start, .5)
         mail = self.tmp/"mail"
         for path in (mail, *mail.rglob("*")):

@@ -7,6 +7,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -2314,6 +2315,8 @@ emit(type='item.completed',item=dict(type='agent_message',text='codex memo'))
             (tools / name).write_text(f"#!/bin/sh\necho by {name}\ncat\n")
             (tools / name).chmod(0o700)
         self.env["HOME"] = str(home)  # not on PATH, as over SSH
+        if shutil.which("delta", path=self.env.get("PATH")):  # this machine has one, which would win
+            self.env["PATH"] = f"{tools}:{self.env['PATH']}"
         for command in (("diff", 1), ("workspace", 1, "diff")):
             code, said = self.on_terminal(*command)
             self.assertEqual(code, 0, said)
