@@ -467,6 +467,31 @@ class Controls(unittest.TestCase):
             self.assertEqual(tmux.call_args.args, ("select-window", "-t", "%5", ";", "select-pane", "-t", "%5"))
             self.assertFalse(self.app.press("q"))
 
+    def test_a_lesson_is_a_chat_that_you_come_back_to(self):
+        from unittest.mock import patch
+        app, job = self.app, self.app.job()
+        self.type("w")
+        self.assertIn("not started", app.message)
+        job.update(policy="chat", branch="orc/x", run="1", agent="claude")
+        app.windows[app.sel] = {"id": "@2", "pane": "%9"}
+        app.scr.getmaxyx.return_value = (32, 160)
+        app.background = lambda work, done: done(work(), None)
+        with patch.object(orcspace, "rows", return_value=[{"id": "7"}]) as rows, \
+                patch.object(orcspace, "tmux", return_value=self.mock(returncode=0, stdout="%5\n")) as tmux:
+            self.type("w")
+            self.assertIn("--no-worktree", rows.call_args.args)
+            self.assertIn(f"chat {job['id']}", rows.call_args.args[-1])
+            self.assertIn("split-window", tmux.call_args.args)
+            self.assertIn("%9", tmux.call_args.args)
+            self.assertIn("attach 7", tmux.call_args.args[-1])
+            app.sel = app.key(job)
+            self.type("w")  # its pane is still open
+            self.assertEqual(tmux.call_args.args, ("select-window", "-t", "%5", ";", "select-pane", "-t", "%5"))
+            app.lessons.clear()  # as after a restart
+            self.type("w")
+            self.assertIn("attach 7", tmux.call_args.args[-1])
+            rows.assert_called_once()
+
     def test_a_blocked_chat_is_a_question_not_an_idle_session(self):
         app = self.app
         app.job().update(policy="chat", status="blocked", memo="Run migrations?")
@@ -1000,6 +1025,24 @@ class Screen(unittest.TestCase):
         self.see("+change", "READY")
         self.keys("C-q")
         self.see("show the change", "open")
+
+    def test_lesson_beside_a_working_chat(self):
+        self.chats('case $ORC_PROMPT in *"learn skill"*) echo LESSON;; *) echo WORKING;; esac; read -r')
+        self.open((160, 32))
+        self.see("online")
+        self.chat()
+        self.write("add retries")
+        self.keys("Enter")
+        self.see("WORKING", seconds=20)
+        self.keys("C-q")
+        self.see("add retries", "w why")
+        self.keys("w")
+        self.see("WORKING", "LESSON", seconds=20)
+        self.keys("C-q")
+        self.see("add retries", "Use the learn skill")
+        lesson = self.rows("show", 2)[0]
+        self.assertEqual((lesson["policy"], lesson["worktree"]), ("chat", "0"))
+        self.assertIn("chat 1", lesson["prompt"])
 
     def test_a_chat_draws_itself_for_the_preview(self):
         # An agent that draws a box as wide as its terminal, again at each resize

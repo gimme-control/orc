@@ -54,6 +54,11 @@ for current behavior.
 - **Diff.** From a conversation, open its diff beside the chat. Browsing files,
   code search, notes and shells are out of scope for now. Delta formats it. It is an
   optional dependency that `orc login` installs, and my own Git pager wins.
+- **Learning.** While an agent works, I can open a lesson beside it to understand the
+  change well enough to decide about it. It is a chat with a skill from
+  `contrib/learnharness`, so the CLI knows nothing about it. It teaches at once, with one
+  quick guess per step and no quiz first. What I know is in one private file per project,
+  outside the repository, because worktrees come and go.
 - **Continuity.** Conversations should outlive individual agent processes.
   I should be able to replace an agent without losing the project's decisions.
   Keep basic guidance in `AGENTS.md`, longer decisions in repository Markdown
@@ -80,5 +85,4 @@ for current behavior.
   a clean Git merge. For shared interfaces, agree on the contract first and
   test the changes together before accepting them.
 
-Project-specific dashboards are outside Orc. Revisit dedicated learning
-functionality after the core workflow. No automatic coordination layer.
+Project-specific dashboards are outside Orc. No automatic coordination layer.

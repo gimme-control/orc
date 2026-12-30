@@ -315,7 +315,8 @@ def start():
 
 
 KEYS = [("n", "new chat"), ("enter", "open it and talk to its agent"), ("ctrl-q", "back to the list. The agent goes on"),
-        ("d", "diff: what it changed"), ("ctrl-]", "switch between a chat and its diff"),
+        ("d", "diff: what it changed"), ("w", "why: learn what it is doing, beside it"),
+        ("ctrl-]", "switch between a chat and what is beside it"),
         ("s", "switch to another agent. The work carries over"), ("m", "merge into your branch"),
         ("e", "archive. Enter in the archive brings a chat back"), ("tab", "the archive, and back"),
         ("j k g G", "move. Space and ctrl-u move by half a screen"), ("q", "back or quit")]
@@ -355,6 +356,7 @@ class App:
         self.paper = None  # the lines of the page on the screen
         self.gone = {}  # when you left each chat
         self.diffs = {}  # their panes, by chat
+        self.lessons = {}  # the same
         self.windows = {}  # the chats that are open behind the list
         self.peek = None  # or a window that only watches the selected chat, for the preview
         self.rest = None, 0, 0  # a chat whose watching ended, when, and the last key before that
@@ -754,7 +756,7 @@ class App:
         status, chat = job["status"], kind(job) == "chat"
         can = ["enter " + ("answer" if status == "blocked" else "talk" if talks(job) or self.reading else "read")]
         if job.get("run"):
-            can += ["d diff", "s switch"] + ["m merge"]*bool(job.get("branch") and (chat or status == "review"))
+            can += ["d diff", "w why", "s switch"] + ["m merge"]*bool(job.get("branch") and (chat or status == "review"))
         if not self.archive:
             can.append("e archive" if chat else "e stop" if status in BUSY else "e close")
         return can + ["? keys", "q back"] if self.reading else can + go
@@ -850,28 +852,68 @@ class App:
         """What it changed so far. A chat can stay visible beside it."""
         if not job.get("run"):
             self.message = "No checkout yet. Wait for the worker to start."
+        elif not self.again(self.diffs, job):
+            chat = self.beside(job)
+            command = ["diff", job["id"]] if not chat and job["status"] in ("review", "completed") and job.get("branch") else ["workspace", job["id"], "diff"]
+            # A short diff otherwise disappears as soon as Git exits.
+            cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
+            self.split(self.diffs, job, chat, cmd, "-b")
+
+    def learn(self, job):
+        """A chat that explains this one while it works. It is a chat like any other, so it is in the list too."""
+        project, repo = job["project"], self.projects[job["project"]]
+        if not job.get("run"):
+            self.message = "It has not started yet."
             return
-        key = self.key(job)
-        pane = self.diffs.pop(key, None)
+        if self.busy or self.again(self.lessons, job):
+            return
+        text = f"Use the learn skill. What is Orc {self.name(job)} doing, and why does it work?"
+        def show(number):
+            chat = self.beside(job)
+            cmd = shlex.join([ORC, "attach", number, "--project", project]) + " || { printf '\\nPress Enter to return '; read -r _; }"
+            self.split(self.lessons, job, chat, cmd)
+        if old := next((j for j in self.jobs.get(project, []) if j.get("prompt") == text and j["status"] != "completed"), None):
+            show(old["id"])
+            return
+        agent = job.get("agent", "")
+        def work():
+            return rows(repo, "chat", "--project", project, "--request-id", str(uuid.uuid4()), "--no-worktree",
+                        *(["--agent", agent] if agent else []), "--", text)[0]["id"]
+        def done(number, error):
+            self.busy = ""
+            if error:
+                self.message = f"No lesson: {error}"
+                return
+            self.add(project, number, prompt=text, agent=agent, parent="", policy="chat", worktree="0")
+            show(number)
+        self.busy = OPENING
+        self.background(work, done)
+
+    def again(self, panes, job):
+        """Go back to a pane that is still open."""
+        pane = panes.pop(self.key(job), None)
         if pane and not tmux("select-window", "-t", pane, ";", "select-pane", "-t", pane).returncode:
-            self.diffs[key] = pane
-            return
-        if talks(job) and job.get("run_status") == "running" and key not in self.windows and self.scr.getmaxyx()[1] >= 90:
+            panes[self.key(job)] = pane
+            return True
+
+    def beside(self, job):
+        """The window of a chat, if there is room for something beside it."""
+        key, room = self.key(job), self.scr.getmaxyx()[1] >= 90
+        if room and talks(job) and job.get("run_status") == "running" and key not in self.windows:
             self.attach(job)
-        chat = self.windows.get(key)
-        command = ["diff", job["id"]] if not chat and job["status"] in ("review", "completed") and job.get("branch") else ["workspace", job["id"], "diff"]
-        # A short diff otherwise disappears as soon as Git exits.
-        cmd = shlex.join([ORC, *command, "--project", job["project"]]) + r"; printf '\nPress Enter to return '; read -r _"
+        return self.windows.get(key) if room else None
+
+    def split(self, panes, job, chat, cmd, *flags):
+        """Run a command beside a chat, or in a window of its own."""
         args = ("-P", "-F", "#{pane_id}", "-c", self.projects[job["project"]], cmd)
-        if chat and self.scr.getmaxyx()[1] >= 90:
-            p = tmux(*self.full(chat), ";", "split-window", "-h", "-b",
-                     "-t", chat["pane"], *args)
+        if chat:
+            p = tmux(*self.full(chat), ";", "split-window", "-h", *flags, "-t", chat["pane"], *args)
         else:
             p = tmux("new-window", *args)
         if p.returncode:
             self.message = clean(p.stderr).strip()
         else:
-            self.diffs[key] = p.stdout.strip()
+            panes[self.key(job)] = p.stdout.strip()
 
     def full(self, chat):
         """Show a chat, which has the size of the screen again before you see it."""
@@ -1356,6 +1398,8 @@ class App:
             self.enter(job)
         elif job and c == "d":
             self.diff(job)
+        elif job and c == "w":
+            self.learn(job)
         elif job and (action := {"s": self.switch, "m": self.merge, "e": self.close}.get(c)):
             action(job)
         return True
