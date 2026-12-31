@@ -208,6 +208,18 @@ class Controls(unittest.TestCase):
         self.type(left)
         self.assertEqual(self.app.chosen()[:2], ("codex", "oracle"))
 
+    def test_busy_server_never_offers_a_project_folder(self):
+        self.workers()
+        server = self.app.workers["a"][-1]
+        server.update(state="available", liveness="online", project_folder="0")
+        self.type("n")
+        self.app.box.folder = True
+        self.assertNotIn("oracle", [name for _, name, _ in self.app.where("a")])
+        self.app.box.folder = False
+        self.app.workers["a"] = [server]
+        self.assertEqual(self.app.chosen()[1], "oracle")
+        self.assertEqual(next(values for key, values, _ in self.app.fields() if key == "folder"), ["own worktree"])
+
     def test_a_chat_can_be_in_the_project_folder(self):
         self.workers()
         self.app.workers["a"][0].update(state="free", liveness="online")
@@ -1007,6 +1019,15 @@ class Screen(unittest.TestCase):
         self.see("80. step", "Look around")
         self.keys("q", "j")
         self.see("Nothing odd", gone=("80. step",))
+
+    def test_crash_reason_visible_before_reopening_a_chat(self):
+        self.rows("chat", "Refactor")
+        self.sh(ORC, "worker", "--chats", "--once", "--", "bash", "-c",
+                'echo 2 > "$ORC_RUN_DIR/oom-gib"; exit 143')
+        self.open((80, 24))
+        self.see("failed", "Out of memory (limit 2 GiB)")
+        self.tmux("resize-window", "-t", "m", "-x", "160", "-y", "30")
+        self.see("What happened", "Out of memory (limit 2 GiB)")
 
     def test_a_failed_job_shows_the_end_of_its_output(self):
         self.job("Break", "seq -f 'step %g.' 100; echo 'No such module' >&2; exit 4")

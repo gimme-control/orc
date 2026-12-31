@@ -17,8 +17,9 @@ ask=()
 if [[ ${ORC_AUTO:-0} == 1 ]]; then ask=(--permission-mode auto); fi
 # Inside tmux its title stands still, so it must not know.
 busy='^(◐|◑|⠂|⠐) ' ready='^✳ ' topic='^[^ ]+ (?!Claude Code$)(.+)$'
-chat=(env -u TMUX -u TMUX_PANE bash -c 'how=--session-id
-  if compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/*/$0.jsonl" >/dev/null; then how=--resume; fi
-  exec claude "$how" "$0" "$@"' "$session" "${strict[@]}" "${ask[@]}" "${model[@]}" ${prompt:+"$prompt"})
+# Run inside the harness account, where Claude stores its transcripts. The
+# isolated worker cannot read the launcher's files, so pass the code as an argument.
+chat=(env -u TMUX -u TMUX_PANE python3 -I -c "$(<"$scripts/agents/claude-session.py")"
+  "$session" "${strict[@]}" "${ask[@]}" "${model[@]}" ${prompt:+"$prompt"})
 # For server.sh: where a login is saved, and how to log in.
 credentials=.claude/.credentials.json login="claude auth login"

@@ -267,7 +267,7 @@ int submit(Call &k) {
     require(source.at("run_status") != "running" && source.at("status") != "queued" &&
                 source.at("status") != "lost" && !source.at("session").empty(),
             "finish or stop the session before switching agents");
-    require(source.at("branch").empty() || (hosted(k.c) && source.at("host") == ".") || has_ref("refs/heads/" + source.at("branch")),
+    require(source.at("branch").empty() || hosted(k.c) || has_ref("refs/heads/" + source.at("branch")),
             "source branch unavailable here, fetch the branch before switching agents");
     check_saved(source);
     const auto message = p["prompt"].empty() ? "Review the existing work and wait for instructions." : p["prompt"];

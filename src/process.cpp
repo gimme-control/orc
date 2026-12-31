@@ -187,7 +187,7 @@ int show_diff(const Args &args) {
   return terminal(cmd);
 }
 thread_local const std::atomic_bool *cancel_git = nullptr;
-Result exec(const Args &args) {
+Result exec(const Args &args, const std::atomic_bool *cancel) {
   fs::create_directories(home / "tmp");
   auto dir = home / "tmp" / nonce();
   require(fs::create_directory(dir), "cannot create scratch directory");
@@ -200,7 +200,9 @@ Result exec(const Args &args) {
   } temp{dir};
   const auto out = dir / "out";
   Process child(args, fs::current_path(), {{"GIT_TERMINAL_PROMPT", "0"}}, out, false, false, -1, false, dir / "err");
-  auto code = child.wait(args.front() == "git" ? cancel_git : nullptr);
+  if (!cancel && args.front() == "git")
+    cancel = cancel_git;
+  auto code = child.wait(cancel);
   auto size = fs::file_size(out);
   require(size <= 16777216, "command output too large");
   std::ifstream f(out, std::ios::binary);

@@ -30,6 +30,24 @@ A machine is called what `hostname -s` says. Write another name to `~/.local/sta
 before `orc init` to change that. A worker offers the agents that are installed. Set
 `ORC_AGENTS=one,two` to choose them, first the one that jobs get when they name none.
 
+The server worker has no project folder even while it is busy. `orc workers --json`
+reports `project_folder` as `"0"` for that worker. Orcspace uses this field when
+offering folder choices. A local-only worker can still use its project folder.
+
+### Sync between machines
+
+Workers connected to the server saved by `orc login` (including `orc init --here`)
+fetch missing commits from that server and push saved worktree changes to the
+job's `orc/*` branch there. This leaves the worker's usual Git remote and
+checked-out branch alone. Run `orc diff ID` in another registered clone to
+fetch the result. Merge and handoff also refresh the branch.
+
+Only committed work travels through Git. For live edits use `orc workspace ID`
+on the worker or set `ORC_ATTACH` as described below. A project-folder chat
+(`--no-worktree`) has no job branch and does not publish its edits.
+After upgrading, restart idle workers to pick up sync. Previously saved local
+branches are not uploaded automatically.
+
 How a job runs on the server:
 
 * Each `run`, `retry` or opened chat makes systemd start a worker, which exits when nothing is left. At most two jobs run at once, and chats take no slot. A timer picks up queued jobs every minute, which covers reboots. A job that was running during a reboot ends as stopped or lost and needs `retry`.
@@ -57,6 +75,21 @@ orc close 42                # finish with it
 * Orc does not record what a chat shows. The agent keeps the conversation.
 * `attach` on a running job asks first, stops the unattended run, then opens its conversation with the same files and restrictions. An ended job opens directly. What you change is saved to its branch when you leave. If saving fails, orc says why and the files stay where they are.
 * `orc chat --json` only queues it and returns the ID.
+
+### Recovering a Claude chat
+
+When you use `/clear` or `/resume` in a Claude chat, Orc follows the new
+conversation. Reopen the same Orc chat as usual. If the last conversation
+has no saved transcript, Orc tries the previous ones in reverse order.
+Use Claude's `/resume` picker to go back to an earlier conversation.
+
+The bundled launcher uses a Claude `SessionStart` hook. It saves only session
+IDs under `~/.claude/orc-sessions/` (or `$CLAUDE_CONFIG_DIR/orc-sessions/`)
+on the worker, keyed by the original Claude ID. Two Orc chats in one folder
+keep separate histories. Claude controls transcript retention. Already-running
+Claude processes need a fresh launch for the hook to take effect. If hooks
+are disabled or a switch predates the upgrade, select the conversation once
+with `/resume` after enabling hooks.
 
 ### Handoffs and the diff
 
@@ -119,8 +152,9 @@ orc worker --name gpu --tags gpu,cuda --agent sim -- python3 experiment.py '{pro
 orc run --agent sim --requires gpu "Run five seeds"
 ```
 
-Add `--connect ubuntu@192.0.2.1` to take jobs from the server's queue. The worker's clone
-needs the job's commit.
+Add `--connect ubuntu@192.0.2.1` to take jobs from the server's queue. If this
+is not the server saved by `orc login`, supply the starting commit in the worker's
+clone and transfer its result yourself.
 
 Workers ask every two seconds for the oldest compatible job matching project, agent and every required tag. A job without an agent goes to the first worker that is free. `--once` polls once per slot and waits for claimed jobs. A successful worker command can report a failed job, see `orc show`. Arguments after `--` go directly to the program. An entire `{prompt}` argument is replaced literally. Use `orc run -- '--json'` for text resembling options. Never use prompt text as program source.
 
@@ -179,9 +213,16 @@ Data commands accept `--json` and emit arrays of objects with string values. Emp
 
 ## Results and recovery
 
+For a failed run, check `orc show ID` or select it in Orcspace. On older
+servers using `isolated.sh`, Orc checks the systemd journal for a confirmed
+out-of-memory failure of that specific agent unit and shows its configured
+memory limit. Exit 137 alone cannot establish why the process died. Without
+a matching journal entry Orc keeps the exit code. Reopening a chat reuses
+the run, so inspect the failure before reopening it.
+
 * Each attempt creates a unique branch and `$ORC_HOME/runs/SESSION/work` on the worker. The adjacent output and check files hold process and check logs. A successful command snapshots all nonignored changes in this initially clean worktree, including new files. Keep unrelated files, generated artifacts and secrets elsewhere. Failures retain the worktree. Use `show ID` and `watch ID --run RUN` for history.
-* Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. Orc checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. Orc never deploys, and pushes only `orc/*` branches from workers started with `--push`.
-* For a remote result, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `close ID TEXT`.
+* Only enable `--auto-merge --check PROGRAM --check-arg ARG` on an explicitly authorized local worker. Repeat --check-arg as needed. Use a dedicated, exclusively managed target checkout. Orc checks the candidate in its worktree, verifies cleanliness and commit identities, renews the lease and allows only a fast-forward from the pinned base. A missing or failed check, conflict, changed candidate or moved target leaves work for review. Consider deployment triggers before enabling integration. Orc never deploys. The coordinator worker uses `--push` to publish job branches to its own `origin`.
+* For a failed push or a worker without automatic sync, inspect the branch on the worker. For example, use `git bundle create /tmp/result.bundle refs/heads/BRANCH`, transfer securely and run `git fetch /path/to/result.bundle refs/heads/BRANCH` in the target clone. Inspect FETCH_HEAD and test the exact intended result. Uncommitted work and ignored artifacts need separate transfer. After human review or manual integration, record the decision with `close ID TEXT`.
 * Stop requests end the supervised process group or dedicated tmux server. When a job of an `orc init --here` service stops or finishes, everything else it started ends too, such as a server left in the background. SIGINT and SIGTERM stop the worker. A crash can leave execution ambiguous. Leases expire after 60 seconds of coordinator time, reflected on the next request. A lost job whose worker is still alive resumes by itself, see Transport. Otherwise inspect the owning machine, logs, checkout and refs before `retry ID`. For an orphaned terminal verify the exact session with `tmux -L SESSION list-sessions` before joining or stopping it manually. Retry retains the base policy, thread and run history. There is no automatic replay. Git and SQLite cannot commit atomically, so verify the actual target after an interruption during integration.
 * Check storage and archive completed work using the maintenance tool.
 

@@ -86,6 +86,27 @@ class OrcTest(unittest.TestCase):
         self.rpc("finish", **self.as_worker(opened), status="completed", detail="exit 0")
         self.assertEqual((self.show(2)["status"], self.show(2)["policy"]), ("failed", "submitted"))
 
+    def test_busy_server_still_has_no_project_folder(self):
+        self.oracle("")
+        (self.home / "launch/demo").write_text("#!/bin/sh\n")
+        self.orc("run", "work")
+        self.rpc("claim", worker="oracle", host=".", agent="claude,codex", tags="", slots="2", interactive="0")
+        server, = self.orc("workers")
+        self.assertEqual((server["state"], server["project_folder"]), ("available", "0"))
+        result = subprocess.run([Orc, "chat", "--machine", "oracle", "--no-worktree"],
+                                cwd=self.repo, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no project folder", result.stderr)
+        self.assertEqual(len(self.orc("log")), 1)
+        self.orc("chat", "--machine", "oracle")
+
+    def test_exit_137_alone_does_not_establish_a_memory_failure(self):
+        self.orc("run", "test")
+        self.worker("raise SystemExit(137)")
+        detail = self.show()["detail"]
+        self.assertIn("exit 137", detail)
+        self.assertNotIn("Out of memory", detail)
+
     def test_chat_machine_and_queue(self):
         self.rpc("claim", worker="laptop", agent="claude", tags="", slots="1",
                  interactive="0", chats="1")
@@ -2123,6 +2144,10 @@ open('result','w').write('ok')
         sudo = (
             f"#!{PY}\nimport os,sys\na=sys.argv[2:]\n"
             "if a[:2]==['-u','orc-agent']: os.execvp(a[2],a[2:])\n"
+            "if a[0]=='journalctl':\n"
+            " assert '_PID=1' in a and 'UNIT_RESULT=oom-kill' in a\n"
+            " assert any(v.startswith('UNIT=orc-job-orc-3-') and v.endswith('-run.service') for v in a)\n"
+            " print('recorded event'); sys.exit()\n"
             "if a[0]!='systemd-run': sys.exit()\n"
             "assert any(v.startswith('TemporaryFileSystem=') and '/jobs:ro' in v for v in a)\n"
             "assert any(v.startswith('BindPaths=') and '/jobs/orc-' in v for v in a)\n"
@@ -2159,6 +2184,8 @@ open('result','w').write('ok')
             ["git", "show", "FETCH_HEAD:new"], cwd=self.repo, env=self.env
         )
         self.assertEqual(new, bytes(range(256)))
+        self.assertIn("Out of memory (limit 2 GiB), exit 3", rows[2]["detail"])
+        self.assertIn("Out of memory", self.run_cmd(Orc, "show", "3"))
         kept = self.home / "runs" / rows[2]["session"] / "work/new"
         self.assertEqual(kept.stat().st_size, 256)
         # The copies stay for orc attach. test_cleanup_of_copies covers their removal.

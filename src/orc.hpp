@@ -113,7 +113,7 @@ struct Result {
 };
 // The execution thread owns this pointer only while supervising one attempt.
 extern thread_local const std::atomic_bool *cancel_git;
-Result exec(const Args &);
+Result exec(const Args &, const std::atomic_bool *cancel = nullptr);
 string checked(const Args &);
 string git(const fs::path &, Args);
 bool has_ref(const string &ref);
@@ -150,7 +150,9 @@ int pane(Args);
 // keeps unfinished work, so it skips repository hooks and signing. EMPTY commits even when
 // there is nothing to add.
 void commit_work(const fs::path &tree, const string &branch, const string &message, bool rescue = false, bool empty = false);
-bool push_work(const fs::path &tree, const string &branch, const string &commit);
+string worker_repository(const Client &);
+void fetch_commit(const string &remote, const string &commit);
+bool push_work(const string &remote, const fs::path &tree, const string &branch, const string &commit);
 // The server from `orc login`. See server.cpp.
 string server();
 bool hosted(const Client &);

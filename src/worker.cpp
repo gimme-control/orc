@@ -98,7 +98,8 @@ struct Config {
   Args cmd, check;
   string save;
   string mailbox, target;
-  bool merge, push;
+  string remote; // empty for workers that keep their results locally
+  bool merge;
   int timeout, idle;
 };
 
@@ -397,7 +398,7 @@ struct Attempt {
       return exec(args);
     };
     if (run({"cat-file", "-e", onto + "^{commit}"}).code)
-      git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", onto});
+      fetch_commit(cfg.remote, onto);
     commit_work(tree, job["branch"], message(), true);
     if (!run({"merge-base", "--is-ancestor", onto, "HEAD"}).code)
       return;
@@ -415,11 +416,13 @@ struct Attempt {
         git(".", {"worktree", "add", "-q", "-f", tree, job["branch"]});
       return;
     }
-    if (cfg.push && exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code)
-      git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", job.at("base")});
-    require(!exec({"git", "cat-file", "-e", job["base"] + "^{commit}"}).code,
-            "missing base " + job["base"] + ", fetch on worker before retry");
-    git(".", {"worktree", "add", "-q", "-b", job["branch"], tree, job["base"]});
+    const auto &base = job.at("base");
+    require(is_commit(base), "invalid base");
+    if (exec({"git", "cat-file", "-e", base + "^{commit}"}).code) {
+      require(!cfg.remote.empty(), "missing base " + base + ", fetch on worker before retry");
+      fetch_commit(cfg.remote, base);
+    }
+    git(".", {"worktree", "add", "-q", "-b", job["branch"], tree, base});
     require(clean(tree), "new worktree dirty");
   }
   static bool clean(const fs::path &path) {
@@ -454,10 +457,17 @@ struct Attempt {
       else if (a == "--prompt={prompt}")
         a = "--prompt=" + prompt();
     int rc = command(args, open, log);
+    int limit = 0;
+    if (rc && std::ifstream(dir / "oom-gib") >> limit && limit > 0) {
+      detail = "Out of memory (limit " + to_string(limit) + " GiB), exit " + to_string(rc);
+      return;
+    }
     if (open && rc == 130)
       rc = 0; // Ctrl-C is a usual way to leave a terminal
     stream(true);
     detail = "exit " + to_string(rc);
+    if (rc == 137)
+      detail += " (possible SIGKILL, cause unconfirmed)";
     if (rc || stop()) {
       if (!stop())
         detail += held(dir / "hold");
@@ -474,20 +484,18 @@ struct Attempt {
     // An agent that committed its work itself still gets its report into Git.
     commit_work(tree, job["branch"], message(), false, !open && g({"rev-parse", "HEAD"}) != start);
     auto candidate = g({"rev-parse", "HEAD"});
-    if (candidate == start) {
-      detail = "exit 0";
-      state = Outcome::Completed;
-      return;
-    }
-    state = Outcome::Review;
-    detail = "changes retained for review";
-    if (cfg.push) {
+    const bool changed = candidate != start;
+    state = changed ? Outcome::Review : Outcome::Completed;
+    detail = changed ? "changes retained for review" : "exit 0";
+    // A resumed chat can still have an unpublished commit from an earlier failed push.
+    if (!cfg.remote.empty() && (changed || candidate != job["base"])) {
       if (!ready())
         return;
-      detail = push_work(tree, job["branch"], candidate) ? "pushed " + job["branch"] + " for review"
-                                                         : "push failed, changes retained for review";
+      detail = push_work(cfg.remote, tree, job["branch"], candidate)
+                   ? "pushed " + job["branch"] + " for review"
+                   : "push failed, changes retained for review";
     }
-    if (open || !cfg.merge || !ready())
+    if (!changed || open || !cfg.merge || !ready())
       return;
     require(!cfg.check.empty(), "no check configured");
     require(clean(tree), "dirty candidate");
@@ -530,7 +538,7 @@ struct Attempt {
         state = now == start ? Outcome::Completed : Outcome::Review; // a person left it like this
       if (now != job["base"]) {
         detail += (open ? ", work committed to " : ", INCOMPLETE work committed to ") + job["branch"];
-        if (cfg.push && !push_work(tree, job["branch"], "HEAD"))
+        if (!cfg.remote.empty() && !push_work(cfg.remote, tree, job["branch"], "HEAD"))
           detail += ", push failed";
       }
     } catch (const std::exception &e) {
@@ -586,7 +594,7 @@ struct Attempt {
       require(i < 300, "the files of this run are in use");
       std::this_thread::sleep_for(100ms);
     }
-    for (auto old : {"argv", "done", "hold", "kept", "paused", "ready", "result", "stop"})
+    for (auto old : {"argv", "done", "hold", "kept", "oom-gib", "paused", "ready", "result", "stop"})
       fs::remove(dir / old);
     if (open && fs::exists(log)) // of the job that is opened, and already sent
       offset = fs::file_size(log);
@@ -810,11 +818,6 @@ void commit_work(const fs::path &tree, const string &branch, const string &messa
   run({"add", "-A", "--", "."});
   run({"commit", "-q", "--allow-empty", "--cleanup=whitespace", "-m", message});
 }
-bool push_work(const fs::path &tree, const string &branch, const string &commit) {
-  // Only ever this job's own branch, and never forced.
-  require(branch.starts_with("orc/orc-"), "invalid branch");
-  return !exec({"git", "-C", tree, "push", "-q", "origin", commit + ":refs/heads/" + branch}).code;
-}
 int pane(Args input) {
   require(input.size() == 2 && !env("ORC_MAIL").empty(), "invalid pane");
   fs::path dir = input[1];
@@ -876,9 +879,10 @@ void worker(Client c, Options o) {
   cfg.idle = number(env("ORC_CHAT_IDLE", "3600"), 0);
   cfg.cmd = o.cmd;
   cfg.merge = o.flag("--auto-merge");
-  cfg.push = o.flag("--push");
+  const bool push = o.flag("--push");
   cfg.mailbox = o.get("--mailbox", c.host);
-  require(!cfg.push || (!cfg.merge && c.host.empty()), "--push needs a local worker without --auto-merge");
+  require(!push || (!cfg.merge && c.host.empty()), "--push needs a local worker without --auto-merge");
+  cfg.remote = push ? "origin" : worker_repository(c);
   if (!c.host.empty()) {
     require(!cfg.merge, "remote integration requires local review");
     name(cfg.mailbox);

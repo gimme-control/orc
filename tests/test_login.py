@@ -308,6 +308,53 @@ esac''')
         job = self.rows("show", 1)[0]
         self.assertEqual((job["memo"], job["status"], job["worker"]), ("from the laptop", "review", "laptop"))
 
+    def test_connected_worker_syncs_through_server_without_using_origin(self):
+        self.ready()
+        desk = self.tmp/"desk"
+        self.git("clone", "-q", self.repo, desk)
+        self.git("config", "orc.project", "My-App", cwd=desk)
+        self.git("config", "user.name", "Desk", cwd=desk)
+        self.git("config", "user.email", "desk@example.invalid", cwd=desk)
+        self.git("remote", "remove", "origin", cwd=desk)
+        worker = ("worker", "--connect", SERVER, "--name", "desk")
+        self.orc(*worker, "--join", cwd=desk)
+
+        # The new commit is only on the submitting machine and the coordinator.
+        (self.repo/"app").write_text("new base\n")
+        self.git("commit", "-qam", "new base")
+        self.orc("run", "--machine", "desk", "copy it")
+        self.orc(*worker, "--once", "--", "bash", "-c", "cat app > copy", cwd=desk)
+        job = self.rows("show", 1)[0]
+        self.assertEqual(job["status"], "review", job)
+        ref = "refs/heads/" + job["branch"]
+        tip = self.git("rev-parse", ref, cwd=desk)
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.project()/"repo.git"), tip)
+        self.assertEqual((desk/"app").read_text(), "one\n")
+        self.assertNotIn(ref, self.git("show-ref"))
+        self.orc("--json", "chat", "--from", 1, "continue")
+        self.assertEqual(self.rows("show", 2)[0]["base"], tip)
+        # A reviewer can have an older copy from before a chat resumed.
+        self.git("update-ref", ref, job["base"])
+        self.assertIn("+new base", self.orc("diff", 1))
+        self.assertEqual(self.git("rev-parse", ref), tip)
+        self.orc("merge", 1)
+        self.assertEqual((self.repo/"copy").read_text(), "new base\n")
+
+    def test_connected_worker_keeps_result_when_server_rejects_push(self):
+        self.ready()
+        hook = self.project()/"repo.git/hooks/update"
+        hook.write_text('#!/bin/sh\ncase "$1" in refs/heads/orc/*) exit 1;; esac\n')
+        hook.chmod(0o700)
+        worker = ("worker", "--connect", SERVER, "--name", "desk")
+        self.orc(*worker, "--join")
+        self.orc("run", "--machine", "desk", "edit")
+        self.orc(*worker, "--once", "--", "bash", "-c", "echo saved > copy")
+        job = self.rows("show", 1)[0]
+        self.assertIn("push failed", job["detail"])
+        self.assertEqual(self.git("show", job["branch"] + ":copy"), "saved")
+        self.orc("merge", 1, ok=False)
+        self.orc("--json", "chat", "--from", 1, "continue", ok=False)
+
     # The whole day
 
     def test_run_diff_merge_through_the_server(self):

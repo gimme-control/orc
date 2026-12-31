@@ -10,8 +10,8 @@ fs::path script(const string &file) {
   require(fs::exists(path), "orc is not fully installed, missing " + path.string());
   return path;
 }
-string repository(const string &project) {
-  return server() + ":.local/state/orc-projects/" + project + "/repo.git";
+string repository(const string &host, const string &project) {
+  return name(host) + ":.local/state/orc-projects/" + project_name(project) + "/repo.git";
 }
 // Never ask for a password, whatever the repository's own SSH settings are.
 Result git_ssh(Args args) {
@@ -19,7 +19,7 @@ Result git_ssh(Args args) {
   for (const auto &word : ssh())
     command += (command.empty() ? "" : " ") + word;
   args.insert(args.begin(), {"env", "-u", "GIT_SSH", "-u", "GIT_SSH_COMMAND", "git", "-c", "core.sshCommand=" + command});
-  return exec(args);
+  return exec(args, cancel_git);
 }
 } // namespace
 
@@ -78,7 +78,8 @@ void host_project(const string &project) {
 
 // The remote job starts from this commit, whether or not it was ever pushed elsewhere.
 void send_commit(const string &project, const string &commit) {
-  auto push = [&] { return git_ssh({"push", "-q", "--no-verify", repository(project), commit + ":refs/orc/base/" + commit}); };
+  const auto remote = repository(server(), project);
+  auto push = [&] { return git_ssh({"push", "-q", "--no-verify", remote, commit + ":refs/orc/base/" + commit}); };
   auto done = push();
   // Another job may send the same commit at the same moment.
   if (done.code && done.error.find("cannot lock ref") != string::npos)
@@ -86,8 +87,32 @@ void send_commit(const string &project, const string &commit) {
   require(!done.code, "cannot send your commit to " + server() + ": " + done.error);
 }
 
+// A connected worker uses the coordinator it joined, even if login changes mid-run.
+string worker_repository(const Client &c) {
+  return hosted(c) ? repository(c.host, c.project) : "";
+}
+
+void fetch_commit(const string &remote, const string &commit) {
+  require(is_commit(commit), "invalid commit");
+  if (remote.empty() || remote == "origin") {
+    git(".", {"fetch", "-q", "--no-write-fetch-head", "origin", commit});
+    return;
+  }
+  auto done = git_ssh({"fetch", "-q", "--no-tags", "--no-write-fetch-head", remote, commit});
+  require(!done.code, "cannot fetch " + commit + ": " + done.error);
+}
+
+bool push_work(const string &remote, const fs::path &tree, const string &branch, const string &commit) {
+  // Only this job's branch, never forced.
+  require(branch.starts_with("orc/orc-") && branch.find(':') == string::npos, "invalid branch");
+  const auto refspec = commit + ":refs/heads/" + branch;
+  if (remote == "origin")
+    return !exec({"git", "-C", tree, "push", "-q", remote, refspec}).code;
+  return !git_ssh({"-C", tree, "push", "-q", "--no-follow-tags", remote, refspec}).code;
+}
+
 void fetch_branch(const Client &c, const string &branch) {
-  const auto from = hosted(c) ? repository(c.project) : "origin";
+  const auto from = hosted(c) ? repository(c.host, c.project) : "origin";
   const auto ref = "refs/heads/" + branch;
   auto done = git_ssh({"fetch", "-q", "--no-write-fetch-head", from, ref + ":" + ref});
   if (!done.code)

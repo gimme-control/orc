@@ -4,14 +4,12 @@
 namespace orc {
 namespace {
 bool here(const string &branch) { return has_ref("refs/heads/" + branch); }
-// Jobs on this computer share this clone. The server keeps the branches of its own, and a
-// session that is opened again adds to them after we already have a copy.
-bool on_server(const Client &c, const Row &t) { return hosted(c) && t.at("host") == "."; }
+// A reopened chat can advance its branch on any connected worker.
 string tip_of(const Client &c, const Row &t) {
   const auto &branch = t.at("branch");
   require(!branch.empty(), "job has no branch");
   require(branch.starts_with("orc/"), "invalid branch");
-  if (!here(branch) || on_server(c, t))
+  if (!here(branch) || hosted(c))
     fetch_branch(c, branch);
   // A tag may have the same short name. Review and merge the exact branch tip.
   return git(".", {"rev-parse", "--verify", "refs/heads/" + branch + "^{commit}"});
@@ -109,12 +107,15 @@ string merge(const Client &c, const Row &t, const string &title) {
 Row follow_up(const Client &c, const Row &t, const string &text) {
   const auto &branch = t.at("branch");
   string tip, tags, machine;
-  if (!branch.empty() && (here(branch) || on_server(c, t))) {
+  if (!branch.empty() && (here(branch) || hosted(c))) {
     try {
       tip = tip_of(c, t);
     } catch (const std::exception &e) {
       if (e.what() != string("this job changed nothing"))
         throw;
+      // Older secondary workers may have kept the only copy of the branch.
+      require(t.at("host") == "." || t.at("detail").starts_with("exit 0"),
+              "source branch unavailable, check the worker before continuing");
     }
   }
   if (!tip.empty() && contains(tip))

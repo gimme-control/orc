@@ -33,6 +33,7 @@ if [[ ${1:-} == --watch ]]; then # PID UNIT
   exit 0
 fi
 
+memory_gib=2
 agent_home=${ORC_AGENT_HOME:-/var/lib/orc-agent}
 out=$(dirname "$PWD")
 label=$(basename "$out")
@@ -65,7 +66,7 @@ as_agent() { # UNIT DIRECTORY PROGRAM ARGS...
     -p ReadWritePaths="$writable" -p UMask=0077 \
     -p CPUQuota=100% -p TasksMax=256 -p LimitFSIZE=512M -p PrivateDevices=yes \
     -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes \
-    -p IPAddressDeny=169.254.169.254 -p MemoryMax=2G -- "$@"
+    -p IPAddressDeny=169.254.169.254 -p MemoryMax="${memory_gib}G" -- "$@"
 }
 
 if [[ ${1:-} == --save ]]; then
@@ -141,4 +142,13 @@ git bundle create -q - "refs/heads/$branch" | as_agent "$unit-copy" "$copy" bash
   fi
   rm .bundle' _ "$branch" "$merged"
 echo "$head" > "$out/copied"
-as_agent "$unit-run" "$copy/work" "$@"
+started=$EPOCHSECONDS
+as_agent "$unit-run" "$copy/work" "$@" || {
+  rc=$?
+  # --collect removes the unit. Match systemd's result for this invocation only.
+  if event=$(sudo -n journalctl -q -b --no-pager -n 1 -o cat --since="@$started" \
+      _PID=1 "UNIT=$unit-run.service" UNIT_RESULT=oom-kill 2>/dev/null) && [[ -n $event ]]; then
+    printf '%s\n' "$memory_gib" > "$out/oom-gib"
+  fi
+  exit "$rc"
+}

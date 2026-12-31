@@ -1,6 +1,7 @@
 """Chats in a real terminal, with fake agents. Same disposable setup as test_orc."""
 
 import fcntl
+import json
 import os
 import pty
 import struct
@@ -10,6 +11,7 @@ import termios
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 import test_orc  # takes the Orc path from argv
@@ -82,12 +84,58 @@ class ChatTest(unittest.TestCase):
                                           env=self.env, capture_output=True, text=True).stdout.strip() == "1")
         return master, client
 
+    def test_claude_tracks_session_switches_per_chat(self):
+        config = self.home.parent / "Claude's config"
+        self.env.update(HOME=str(self.home.parent), CLAUDE_CONFIG_DIR=str(config),
+                        PATH=f"{self.bin}:{self.env['PATH']}", ORC_AGENT="claude", ORC_CHAT="1", ORC_PROMPT="")
+        fake = self.bin / "claude"
+        fake.write_text(f"#!{sys.executable}\nimport sys, json\nprint(json.dumps(sys.argv[1:]))\n")
+        fake.chmod(0o700)
+        transcripts = config / "projects" / "same-folder"
+        transcripts.mkdir(parents=True)
+
+        def launch(chat):
+            folder = self.home / chat
+            folder.mkdir(exist_ok=True)
+            self.env["ORC_RUN_DIR"] = str(folder)
+            args = json.loads(self.run_cmd("bash", test_orc.SCRIPTS / "job.sh"))
+            settings = json.loads(args[args.index("--settings") + 1])
+            hook = settings["hooks"]["SessionStart"][0]
+            self.assertEqual(hook["matcher"], "clear|resume")
+            return args[:2], hook["hooks"][0]["command"]
+
+        def switch(command, source, session):
+            data = dict(hook_event_name="SessionStart", source=source, session_id=session)
+            self.run_cmd("sh", "-c", command, stdin=json.dumps(data))
+
+        (flag, first), hook = launch("one")
+        self.assertEqual(flag, "--session-id")
+        (transcripts / f"{first}.jsonl").touch()
+        (_, other), other_hook = launch("two")
+        second, third = str(uuid.uuid4()), str(uuid.uuid4())
+        for sid in (second, third):
+            (transcripts / f"{sid}.jsonl").touch()
+            switch(hook, "clear", sid)
+            self.assertEqual(launch("one")[0], ["--resume", sid])
+        switch(other_hook, "clear", other)
+        switch(hook, "resume", second)
+        switch(hook, "fork", third)
+        switch(hook, "clear", str(uuid.uuid4()))  # never saved
+        self.assertEqual(launch("one")[0], ["--resume", second])
+        self.assertEqual(launch("two")[0], ["--session-id", other])
+        self.assertEqual((self.home / "one/session").read_text(), first)
+        (transcripts / f"{second}.jsonl").unlink()
+        self.assertEqual(launch("one")[0], ["--resume", third])
+        (transcripts / f"{third}.jsonl").unlink()
+        self.assertEqual(launch("one")[0], ["--resume", first])
+
     def test_chat_watch_detach_and_return(self):
         self.env.pop("TMUX", None)
         self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
         (self.bin / "claude").write_text(f"""#!{sys.executable}
 import sys, os
-assert sys.argv[1] == '--session-id' and sys.argv[3:] == ['--model', 'opus'] and os.isatty(0)
+assert sys.argv[1] == '--session-id' and sys.argv[3] == '--settings'
+assert sys.argv[5:] == ['--model', 'opus'] and os.isatty(0)
 open('ready', 'w').close()
 open('answer', 'w').write(input())
 """)

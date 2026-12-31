@@ -484,12 +484,16 @@ Rows assign(DB &db, Row &p, const string &project) {
   model(p["model"]);
   if (!machine.empty()) {
     name(machine);
-    require(!q("SELECT 1 FROM workers w WHERE project=:project AND name=:machine "
+    const auto matches = q("SELECT host FROM workers w WHERE project=:project AND name=:machine "
                "AND (:agent='default' OR instr(','||agent||',',','||:agent||',')>0) AND NOT EXISTS("
                "SELECT 1 FROM json_each('[\"'||replace(:tags,',','\",\"')||'\"]') "
-               "WHERE value!='' AND instr(','||w.tags||',',','||value||',')=0)").empty(),
+               "WHERE value!='' AND instr(','||w.tags||',',','||value||',')=0)");
+    require(!matches.empty(),
             "no " + (p["agent"] == "default" ? "" : p["agent"] + " ") + "worker " + (p["tags"].empty() ? "" : "with " + p["tags"] + " ") + "on " + machine +
                 " has ever joined, see orc workers");
+    if (p["worktree"] == "0")
+      require(matches.front().at("host") != "." || !fs::is_regular_file(launcher(project)),
+              machine + " has no project folder, choose a worktree or another machine");
   }
   if (!machine.empty())
     p["tags"] += (p["tags"].empty() ? "@" : ",@") + machine;
@@ -605,8 +609,11 @@ Rows machines(DB &db, Row &p) {
         CASE WHEN age<60 THEN max(0,slots-busy) ELSE 0 END AS free,
         CASE WHEN age>=60 THEN 'stale' WHEN busy>=slots THEN 'full' ELSE 'available' END AS state
       FROM capacity ORDER BY name)SQL" + page(p), p);
+  const bool hosted = fs::is_regular_file(launcher(project));
   for (auto &w : workers) {
-    if (w.at("host") == "." && w.at("busy") == "0" && fs::is_regular_file(launcher(project)))
+    const bool server = hosted && w.at("host") == ".";
+    w["project_folder"] = server ? "0" : "1";
+    if (server && w.at("busy") == "0")
       w["state"] = "on-demand";
     const auto deferred = cooling(db, project, w.at("name"));
     if (deferred.empty())
